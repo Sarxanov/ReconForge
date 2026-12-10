@@ -37,7 +37,9 @@ class Config:
         )
         self.network_enabled = network_enabled
         self.web_enabled = web_enabled
-        ScopeManager(list(targets), require_confirmation=require_confirmation)
+        self._scope = ScopeManager(
+            list(targets), require_confirmation=require_confirmation
+        )
         if not require_confirmation:
             raise ConfigurationError("require_confirmation must remain enabled for active operations")
         if not output_directory.strip():
@@ -45,7 +47,7 @@ class Config:
 
     @property
     def scope(self) -> ScopeManager:
-        return ScopeManager(list(self.targets), self.require_confirmation)
+        return self._scope
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> "Config":
