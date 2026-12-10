@@ -3,48 +3,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 import xml.etree.ElementTree as ET
 
+from .core.models import Host, Port, ScanResult
+
 
 class NmapParseError(ValueError):
     """Raised when an Nmap XML file cannot be read or parsed."""
-
-
-@dataclass
-class Port:
-    """A port and its observed service details."""
-
-    number: Optional[int]
-    protocol: str
-    state: str
-    service: str = ""
-    product: str = ""
-    version: str = ""
-    extra_info: str = ""
-
-
-@dataclass
-class Host:
-    """A host discovered in an Nmap scan."""
-
-    address: str
-    hostnames: list[str] = field(default_factory=list)
-    state: str = "unknown"
-    ports: list[Port] = field(default_factory=list)
-
-
-@dataclass
-class ScanResult:
-    """Complete parsed Nmap scan result."""
-
-    hosts: list[Host] = field(default_factory=list)
-    scanner: str = ""
-    args: str = ""
-    start_time: str = ""
-    input_path: str = ""
 
 
 def _attribute(element: Optional[ET.Element], name: str) -> str:
@@ -68,14 +36,43 @@ def parse_nmap_xml(input_path: str | Path) -> ScanResult:
         raise NmapParseError(f"Unable to parse Nmap XML file '{path}': {exc}") from exc
 
     root = tree.getroot()
+    if root.tag != "nmaprun":
+        raise NmapParseError(f"Unexpected XML root element in '{path}': {root.tag}")
+    return parse_nmap_element(root, str(path))
+
+
+def parse_nmap_xml_content(content: str, source: str = "<nmap output>") -> ScanResult:
+    """Parse Nmap XML text returned by the scanner integration."""
+    try:
+        root = ET.fromstring(content)
+    except ET.ParseError as exc:
+        raise NmapParseError(f"Unable to parse Nmap XML from {source}: {exc}") from exc
+    if root.tag != "nmaprun":
+        raise NmapParseError(f"Unexpected XML root element in {source}: {root.tag}")
+    return parse_nmap_element(root, source)
+
+
+def parse_nmap_element(root: ET.Element, source: str) -> ScanResult:
+    """Convert a validated Nmap XML element into shared result models."""
+    started = _attribute(root, "start")
+    if started.isdigit():
+        try:
+            started = datetime.fromtimestamp(int(started), timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError):
+            pass
     result = ScanResult(
         scanner=_attribute(root, "scanner"),
         args=_attribute(root, "args"),
-        start_time=_attribute(root, "start"),
-        input_path=str(path),
+        start_time=started,
+        input_path=source,
+        scan_type="nmap",
     )
     for host_element in root.findall("host"):
-        address_element = host_element.find("address")
+        addresses = host_element.findall("address")
+        address_element = next(
+            (item for item in addresses if item.get("addrtype") in {"ipv4", "ipv6"}),
+            addresses[0] if addresses else None,
+        )
         address = _attribute(address_element, "addr") or "unknown"
         hostnames = [
             name
@@ -94,6 +91,15 @@ def parse_nmap_xml(input_path: str | Path) -> ScanResult:
                 number = int(number_text) if number_text else None
             except ValueError:
                 number = None
+            if number is not None and not 1 <= number <= 65535:
+                number = None
+            confidence_text = _attribute(service_element, "conf")
+            try:
+                confidence = int(confidence_text) if confidence_text else None
+            except ValueError:
+                confidence = None
+            if confidence is not None and not 0 <= confidence <= 10:
+                confidence = None
             ports.append(
                 Port(
                     number=number,
@@ -103,11 +109,12 @@ def parse_nmap_xml(input_path: str | Path) -> ScanResult:
                     product=_attribute(service_element, "product"),
                     version=_attribute(service_element, "version"),
                     extra_info=_attribute(service_element, "extrainfo"),
+                    confidence=confidence,
                 )
             )
-        result.hosts.append(
-            Host(address=address, hostnames=hostnames, state=state, ports=ports)
-        )
+        result.hosts.append(Host(address=address, hostnames=hostnames, state=state, ports=ports))
+        if address != "unknown":
+            result.targets.append(address)
     return result
 
 

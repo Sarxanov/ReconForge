@@ -1,0 +1,60 @@
+import socket
+
+import pytest
+
+from reconforge.core.exceptions import ScopeError
+from reconforge.core.scope import ScopeManager
+
+
+def test_ip_cidr_and_ipv6_scope_validation():
+    scope = ScopeManager(["192.0.2.0/28", "2001:db8::1"])
+    assert scope.validate_target("192.0.2.4") == "192.0.2.4"
+    assert scope.validate_target("2001:db8::1") == "2001:db8::1"
+    with pytest.raises(ScopeError):
+        scope.validate_target("192.0.2.16")
+
+
+def test_cidr_must_be_strict_and_inside_scope():
+    scope = ScopeManager(["192.0.2.0/24"])
+    assert scope.validate_target("192.0.2.0/25") == "192.0.2.0/25"
+    with pytest.raises(ScopeError):
+        scope.validate_target("192.0.2.1/24")
+    with pytest.raises(ScopeError):
+        scope.validate_target("198.51.100.0/24")
+
+
+def test_only_configured_hostname_is_allowed_without_cidr_scope():
+    scope = ScopeManager(["authorized.example.test"])
+    assert scope.validate_target("AUTHORIZED.example.test.") == "authorized.example.test"
+    with pytest.raises(ScopeError):
+        scope.validate_target("other.example.test")
+
+
+def test_cidr_hostname_requires_every_resolved_address_in_range(monkeypatch):
+    scope = ScopeManager(["192.0.2.0/24"])
+    monkeypatch.setattr(
+        ScopeManager,
+        "resolve",
+        staticmethod(lambda _host: {"192.0.2.2", "198.51.100.2"}),
+    )
+    with pytest.raises(ScopeError, match="outside configured scope"):
+        scope.validate_target("host.example.test")
+
+
+def test_url_validation_rejects_credentials_and_unscoped_redirects():
+    scope = ScopeManager(["authorized.example.test"])
+    assert scope.validate_url("https://authorized.example.test/path")
+    with pytest.raises(ScopeError):
+        scope.validate_url("https://user:pass@authorized.example.test/")
+    with pytest.raises(ScopeError):
+        scope.validate_url("https://other.example.test/")
+
+
+def test_dns_resolution_error_is_reported(monkeypatch):
+    scope = ScopeManager(["192.0.2.0/24"])
+    def fail(*_args, **_kwargs):
+        raise socket.gaierror("offline")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fail)
+    with pytest.raises(ScopeError, match="Unable to resolve"):
+        scope.validate_target("host.example.test")

@@ -41,3 +41,17 @@ def test_empty_scan_is_valid(tmp_path):
     path = tmp_path / "empty.xml"
     path.write_text("<nmaprun/>")
     assert parse_nmap_xml(path).hosts == []
+
+
+def test_invalid_port_and_service_confidence_are_not_misclassified(tmp_path):
+    path = tmp_path / "ports.xml"
+    path.write_text(
+        '<nmaprun><host><address addr="2001:db8::1" addrtype="ipv6"/>'
+        '<ports><port protocol="tcp" portid="70000"><state state="closed"/>'
+        '<service name="ssh" conf="99"/></port></ports></host></nmaprun>'
+    )
+    result = parse_nmap_xml(path)
+    assert result.hosts[0].address == "2001:db8::1"
+    assert result.hosts[0].ports[0].number is None
+    assert result.hosts[0].ports[0].state == "closed"
+    assert result.hosts[0].ports[0].confidence is None
