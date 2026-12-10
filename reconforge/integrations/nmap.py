@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from ipaddress import ip_network
-from pathlib import Path
+from ipaddress import ip_address, ip_network
+import math
 import shutil
 import subprocess
+import time
 
-from ..core.scope import ScopeManager
-from ..nmap_parser import ScanResult, parse_nmap_xml_content
+from ..core.scope import ResolvedTarget, ScopeManager
+from ..nmap_parser import NmapParseError, ScanResult, parse_nmap_xml_content
 
 
 class NmapError(RuntimeError):
@@ -47,7 +48,7 @@ class NmapIntegration:
 
     def scan(
         self,
-        targets: list[str],
+        targets: list[str | ResolvedTarget],
         scope: ScopeManager,
         *,
         confirmed: bool = False,
@@ -58,11 +59,22 @@ class NmapIntegration:
             raise NmapError("Explicit confirmation is required before an active Nmap scan")
         if not targets:
             raise NmapError("At least one explicitly scoped target is required")
-        if timeout <= 0 or timeout > 3600:
+        if not math.isfinite(timeout) or timeout <= 0 or timeout > 3600:
             raise NmapError("Scan timeout must be greater than zero and at most 3600 seconds")
         if len(targets) > 256:
             raise NmapError("A scan is limited to 256 explicit targets")
-        checked = [scope.validate_target(target) for target in targets]
+        checked: list[str] = []
+        resolution_metadata: dict[str, list[str]] = {}
+        for requested in targets:
+            target = (
+                requested
+                if isinstance(requested, ResolvedTarget)
+                else scope.resolve_target(requested)
+            )
+            scope.validate_resolved(target)
+            if target.hostname:
+                resolution_metadata[target.requested] = list(target.addresses)
+            checked.extend(target.addresses)
         address_count = 0
         for target in checked:
             try:
@@ -78,34 +90,78 @@ class NmapIntegration:
         if address_count > 256:
             raise NmapError("A scan is limited to 256 total target addresses")
         version = self.detect()
-        command = [
-            version.executable,
-            "-sV",
-            "--version-light",
-            "-T3",
-            "-oX",
-            "-",
-            *checked,
-        ]
+        has_ipv4 = any(
+            _target_family(target) == 4 for target in checked if "/" not in target
+        )
+        has_ipv6 = any(
+            _target_family(target) == 6 for target in checked if "/" not in target
+        )
+        network_families = {
+            ip_network(target, strict=False).version for target in checked if "/" in target
+        }
+        families = {4} if has_ipv4 else set()
+        if has_ipv6:
+            families.add(6)
+        families.update(network_families)
+        if not families:
+            raise NmapError("No valid targets remain after scope validation")
         started = datetime.now(timezone.utc).isoformat()
-        try:
-            completed = subprocess.run(
-                command,
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise NmapError(f"Nmap scan exceeded its {timeout:g}s timeout") from exc
-        except subprocess.CalledProcessError as exc:
-            detail = (exc.stderr or exc.stdout or "no diagnostic output").strip()
-            raise NmapError(f"Nmap failed: {detail}") from exc
-        except OSError as exc:
-            raise NmapError(f"Unable to execute Nmap: {exc}") from exc
-        result = parse_nmap_xml_content(completed.stdout)
+        deadline = time.monotonic() + timeout
+        results: list[ScanResult] = []
+        for family in sorted(families):
+            family_targets = [
+                target for target in checked if _target_family(target) == family
+            ]
+            command = [
+                version.executable,
+                *(["-6"] if family == 6 else []),
+                "-sV",
+                "--version-light",
+                "-T3",
+                "-oX",
+                "-",
+                *family_targets,
+            ]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise NmapError(f"Nmap scan exceeded its {timeout:g}s timeout")
+            try:
+                completed = subprocess.run(
+                    command,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=remaining,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise NmapError(f"Nmap scan exceeded its {timeout:g}s timeout") from exc
+            except subprocess.CalledProcessError as exc:
+                detail = (exc.stderr or exc.stdout or "no diagnostic output").strip()
+                raise NmapError(f"Nmap failed: {detail}") from exc
+            except OSError as exc:
+                raise NmapError(f"Unable to execute Nmap: {exc}") from exc
+            try:
+                results.append(parse_nmap_xml_content(completed.stdout))
+            except NmapParseError as exc:
+                raise NmapError(f"Nmap returned malformed XML: {exc}") from exc
+        result = results[0]
+        for other in results[1:]:
+            result.hosts.extend(other.hosts)
         result.targets = checked
         result.start_time = started
         result.end_time = datetime.now(timezone.utc).isoformat()
-        result.metadata.update({"nmap_version": version.version, "profile": "service-light"})
+        result.metadata.update(
+            {
+                "nmap_version": version.version,
+                "profile": "service-light",
+                "resolved_targets": resolution_metadata,
+            }
+        )
         return result
+
+
+def _target_family(target: str) -> int:
+    try:
+        return ip_address(target).version
+    except ValueError:
+        return ip_network(target, strict=False).version

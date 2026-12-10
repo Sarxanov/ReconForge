@@ -1,15 +1,16 @@
-"""Certificate and negotiated TLS inspection with verification enabled."""
+"""Certificate and negotiated TLS inspection with pinned, verified connections."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-import socket
+import math
 import ssl
 from urllib.parse import urlsplit
 
 from ...core.exceptions import ScopeError
-from ...core.scope import ScopeManager
+from ...core.scope import ResolvedTarget, ScopeManager
+from .connection import connect_numeric
 
 
 @dataclass
@@ -24,6 +25,8 @@ class TLSInspectionResult:
     hostname_matches: bool | None = None
     tls_version: str = ""
     certificate_verified: bool | None = None
+    endpoint_address: str = ""
+    resolved_addresses: list[str] = field(default_factory=list)
     error: str = ""
 
 
@@ -34,44 +37,77 @@ def inspect_tls(
     timeout: float = 5.0,
     confirmed: bool = False,
 ) -> TLSInspectionResult:
-    """Connect using the platform trust store; never disable verification."""
-    if timeout <= 0 or timeout > 30:
+    """Inspect an HTTPS target using a pinned IP and original-hostname SNI."""
+    if not math.isfinite(timeout) or timeout <= 0 or timeout > 30:
         raise ValueError("TLS timeout must be greater than zero and at most 30 seconds")
-    parsed = urlsplit(target if "://" in target else f"https://{target}")
-    if parsed.scheme != "https" or not parsed.hostname:
+    candidate = target if "://" in target else f"https://{target}"
+    try:
+        scope.validate_url(candidate)
+        parsed = urlsplit(candidate)
+        hostname = parsed.hostname or ""
+        port = parsed.port or 443
+    except ScopeError:
+        raise
+    except ValueError as exc:
+        raise ValueError(f"Invalid TLS target: {exc}") from exc
+    if parsed.scheme.lower() != "https" or not hostname:
         raise ValueError("TLS target must be an HTTPS URL or hostname")
     if scope.require_confirmation and not confirmed:
         raise ScopeError("Explicit confirmation is required for TLS inspection")
-    scope.validate_url(f"https://{parsed.hostname}:{parsed.port or 443}/")
-    host = parsed.hostname
-    port = parsed.port or 443
-    result = TLSInspectionResult(host=host, port=port)
-    context = ssl.create_default_context()
     try:
-        with socket.create_connection((host, port), timeout=timeout) as raw:
-            with context.wrap_socket(raw, server_hostname=host) as connection:
-                certificate = connection.getpeercert()
-                result.certificate_subject = _format_name(certificate.get("subject", ()))
-                result.certificate_issuer = _format_name(certificate.get("issuer", ()))
-                result.not_before = certificate.get("notBefore", "")
-                result.not_after = certificate.get("notAfter", "")
-                if result.not_after:
-                    expires = ssl.cert_time_to_seconds(result.not_after)
-                    result.expired = expires < datetime.now(timezone.utc).timestamp()
-                result.hostname_matches = True
-                result.tls_version = connection.version() or ""
-                result.certificate_verified = True
-    except ssl.SSLCertVerificationError as exc:
-        result.certificate_verified = False
-        if "certificate has expired" in str(exc).lower():
-            result.expired = True
-        result.hostname_matches = (
-            False if "hostname" in str(exc).lower() or "ip address mismatch" in str(exc).lower()
-            else None
-        )
-        result.error = f"Certificate verification failed: {exc}"
-    except (OSError, ssl.SSLError, ScopeError) as exc:
-        result.error = str(exc)
+        destination: ResolvedTarget = scope.resolve_url(candidate)
+        scope.validate_resolved(destination)
+    except ScopeError as exc:
+        raise ScopeError(f"Unable to authorize TLS destination: {exc}") from exc
+
+    result = TLSInspectionResult(
+        host=hostname,
+        port=port,
+        resolved_addresses=list(destination.addresses),
+    )
+    context = ssl.create_default_context()
+    errors: list[str] = []
+    for address in destination.addresses:
+        result.endpoint_address = address
+        try:
+            raw = connect_numeric(address, port, timeout)
+            try:
+                with context.wrap_socket(raw, server_hostname=hostname) as connection:
+                    certificate = connection.getpeercert()
+                    result.certificate_subject = _format_name(
+                        certificate.get("subject", ())
+                    )
+                    result.certificate_issuer = _format_name(
+                        certificate.get("issuer", ())
+                    )
+                    result.not_before = certificate.get("notBefore", "")
+                    result.not_after = certificate.get("notAfter", "")
+                    if result.not_after:
+                        expires = ssl.cert_time_to_seconds(result.not_after)
+                        result.expired = (
+                            expires < datetime.now(timezone.utc).timestamp()
+                        )
+                    result.hostname_matches = True
+                    result.tls_version = connection.version() or ""
+                    result.certificate_verified = True
+                    return result
+            finally:
+                raw.close()
+        except ssl.SSLCertVerificationError as exc:
+            result.certificate_verified = False
+            if "certificate has expired" in str(exc).lower():
+                result.expired = True
+            result.hostname_matches = (
+                False
+                if "hostname" in str(exc).lower()
+                or "ip address mismatch" in str(exc).lower()
+                else None
+            )
+            result.error = f"Certificate verification failed: {exc}"
+            return result
+        except (OSError, ssl.SSLError, TimeoutError) as exc:
+            errors.append(f"{address}: {exc}")
+    result.error = "; ".join(errors) or "No authorized TLS destinations were available"
     return result
 
 

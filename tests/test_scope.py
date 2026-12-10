@@ -3,7 +3,7 @@ import socket
 import pytest
 
 from reconforge.core.exceptions import ScopeError
-from reconforge.core.scope import ScopeManager
+from reconforge.core.scope import ResolvedTarget, ScopeManager
 
 
 def test_ip_cidr_and_ipv6_scope_validation():
@@ -58,3 +58,50 @@ def test_dns_resolution_error_is_reported(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", fail)
     with pytest.raises(ScopeError, match="Unable to resolve"):
         scope.validate_target("host.example.test")
+
+
+def test_resolved_target_is_pinned_and_revalidated_without_dns(monkeypatch):
+    scope = ScopeManager(["192.0.2.0/24"])
+    calls = []
+
+    def resolver(hostname):
+        calls.append(hostname)
+        return {"192.0.2.25"}
+
+    monkeypatch.setattr(ScopeManager, "resolve", staticmethod(resolver))
+    target = scope.resolve_target("app.example.test")
+    scope.validate_resolved(target)
+    assert target.addresses == ("192.0.2.25",)
+    assert calls == ["app.example.test"]
+
+
+def test_forged_resolved_target_cannot_bypass_scope():
+    scope = ScopeManager(["authorized.example.test"])
+    forged = ResolvedTarget(
+        "authorized.example.test",
+        ("127.0.0.1",),
+        hostname="authorized.example.test",
+    )
+    with pytest.raises(ScopeError, match="not authorized by this scope"):
+        scope.validate_resolved(forged)
+
+
+def test_explicit_url_scope_authorizes_only_matching_origin():
+    scope = ScopeManager(["https://service.example.test:8443/path"])
+    assert scope.validate_url("https://service.example.test:8443/other")
+    with pytest.raises(ScopeError, match="outside configured scope"):
+        scope.validate_url("http://service.example.test:8443/")
+    with pytest.raises(ScopeError, match="outside configured scope"):
+        scope.validate_url("https://service.example.test/")
+    with pytest.raises(ScopeError):
+        scope.validate_target("service.example.test")
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["127.1", "2130706433", "0x7f000001", "::ffff:127.0.0.1"],
+)
+def test_ambiguous_ip_representations_are_rejected(target):
+    scope = ScopeManager(["127.0.0.0/8"])
+    with pytest.raises(ScopeError):
+        scope.validate_target(target)
