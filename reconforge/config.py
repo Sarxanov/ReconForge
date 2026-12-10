@@ -97,7 +97,7 @@ class Config:
 
     def initialize_file(self) -> Path:
         """Create a private config file without replacing existing content."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
             descriptor = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:

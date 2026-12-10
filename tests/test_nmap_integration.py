@@ -1,4 +1,4 @@
-from pathlib import Path
+import shutil
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -33,7 +33,7 @@ def test_nmap_invocation_uses_fixed_args_and_scoped_target():
     assert "-oX" in args and "127.0.0.1" in args
     assert result.hosts[0].ports[0].state == "open"
     assert result.metadata["profile"] == "service-light"
-    assert run.call_args.kwargs["timeout"] == 600.0
+    assert run.call_args.kwargs["timeout"] == pytest.approx(600.0)
 
 
 def test_nmap_scan_rejects_out_of_scope_before_process_execution():
@@ -74,3 +74,82 @@ def test_nmap_timeout_is_reported():
     with patch("reconforge.integrations.nmap.subprocess.run", side_effect=TimeoutError):
         with pytest.raises(NmapError):
             integration.detect()
+
+
+def test_nmap_scan_interrupt_propagates_for_cli_exit_handling():
+    integration = NmapIntegration()
+    integration.executable = "/usr/bin/nmap"
+    calls = [
+        SimpleNamespace(stdout="Nmap version 7.95", stderr=""),
+        KeyboardInterrupt,
+    ]
+    with patch("reconforge.integrations.nmap.subprocess.run", side_effect=calls):
+        with pytest.raises(KeyboardInterrupt):
+            integration.scan(
+                ["127.0.0.1"], ScopeManager(["127.0.0.1"]), confirmed=True
+            )
+
+
+def test_nmap_rejects_nonfinite_timeout_before_execution():
+    integration = NmapIntegration()
+    integration.executable = "/usr/bin/nmap"
+    with patch("reconforge.integrations.nmap.subprocess.run") as run:
+        with pytest.raises(NmapError, match="timeout"):
+            integration.scan(
+                ["127.0.0.1"],
+                ScopeManager(["127.0.0.1"]),
+                confirmed=True,
+                timeout=float("nan"),
+            )
+    run.assert_not_called()
+
+
+def test_nmap_supports_ipv6_with_fixed_flag():
+    integration = NmapIntegration()
+    integration.executable = "/usr/bin/nmap"
+    calls = [
+        SimpleNamespace(stdout="Nmap version 7.95", stderr=""),
+        SimpleNamespace(stdout=XML.replace("127.0.0.1", "2001:db8::1"), stderr=""),
+    ]
+    with patch("reconforge.integrations.nmap.subprocess.run", side_effect=calls) as run:
+        integration.scan(
+            ["2001:db8::1"], ScopeManager(["2001:db8::1"]), confirmed=True
+        )
+    assert "-6" in run.call_args.args[0]
+
+
+def test_mixed_ip_families_use_separate_fixed_profile_runs():
+    integration = NmapIntegration()
+    integration.executable = "/usr/bin/nmap"
+    calls = [
+        SimpleNamespace(stdout="Nmap version 7.95", stderr=""),
+        SimpleNamespace(stdout=XML, stderr=""),
+        SimpleNamespace(
+            stdout=XML.replace("127.0.0.1", "2001:db8::1"),
+            stderr="",
+        ),
+    ]
+    with patch("reconforge.integrations.nmap.subprocess.run", side_effect=calls) as run:
+        result = integration.scan(
+            ["127.0.0.1", "2001:db8::1"],
+            ScopeManager(["127.0.0.1", "2001:db8::1"]),
+            confirmed=True,
+        )
+    scan_commands = [call.args[0] for call in run.call_args_list[1:]]
+    assert len(scan_commands) == 2
+    assert "-6" not in scan_commands[0]
+    assert "-6" in scan_commands[1]
+    assert len(result.hosts) == 2
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("nmap") is None, reason="Nmap is not installed")
+def test_real_nmap_localhost_only():
+    result = NmapIntegration().scan(
+        ["127.0.0.1"],
+        ScopeManager(["127.0.0.1"]),
+        confirmed=True,
+        timeout=120,
+    )
+    assert result.targets == ["127.0.0.1"]
+    assert result.metadata["nmap_version"].startswith("Nmap version")

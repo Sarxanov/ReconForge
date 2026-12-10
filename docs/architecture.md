@@ -16,7 +16,7 @@ ReconForge is a Python 3.10+ CLI with standard-library runtime dependencies.
 
 ## Data flow
 
-Active CLI operations load config, show the selected target, require user confirmation, and pass a configured `ScopeManager` to the module. Results use `ScanResult` and related dataclasses, then the engine saves a snapshot to SQLite. Reports and comparisons consume those same result models. Existing Nmap XML is imported as data and does not start a scan.
+Active CLI operations load config, show the selected target, require user confirmation, and pass a configured `ScopeManager` to the module. Hostname targets become immutable `ResolvedTarget` records: each DNS answer is checked once and consumers revalidate the pinned addresses without another lookup. HTTP/TLS transports connect to those IP literals while preserving the original hostname for Host/SNI/certificate verification. Results use `ScanResult` and related dataclasses, then the engine saves a snapshot to SQLite. Reports and comparisons consume those same result models. Existing Nmap XML is imported as data and does not start a scan.
 
 ## Extension boundary
 

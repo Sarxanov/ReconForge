@@ -7,7 +7,8 @@ ReconForge is intended for systems that the operator owns or is explicitly autho
 - Default target: `127.0.0.1`.
 - Scope supports individual IPs, strict CIDRs, and exact hostnames.
 - URLs must use HTTP or HTTPS and cannot include user credentials.
-- Resolved addresses are checked against configured CIDRs when a hostname is authorized through a network range.
+- Hostnames are resolved once immediately before connection; every answer is checked against configured CIDRs unless the exact hostname or URL origin is explicitly authorized.
+- HTTP/TLS sockets connect only to those validated numeric addresses. The original hostname is retained for the HTTP Host header, TLS SNI, and certificate hostname verification, preventing a second lookup from changing the destination.
 - Redirect destinations are checked against the same configured scope.
 - Every active CLI operation displays targets and requires confirmation; `--yes` is an explicit operator confirmation.
 - HTTP/TLS/DNS APIs and Nmap adapter also require a scope object; active APIs require explicit confirmation.
@@ -21,6 +22,6 @@ No exploitation, brute-force, credential attacks, evasion, persistence, or secur
 
 ## Limitations
 
-TLS verification errors can prevent retrieval of the complete peer certificate; such failures are not mislabeled as confirmed certificate findings. The implementation does not separately probe TLS 1.0/1.1 support. DNS resolution reports addresses from the system resolver only and does not query arbitrary RR types or enumerate subdomains. Scope validation and subsequent hostname resolution cannot eliminate DNS time-of-check/time-of-use changes in all operating-system networking paths; exact IP targets or dedicated lab DNS are preferable for sensitive assessments.
+TLS verification errors can prevent retrieval of the complete peer certificate; such failures are not mislabeled as confirmed certificate findings. The implementation does not separately probe TLS 1.0/1.1 support. DNS resolution reports addresses from the system resolver only and does not query arbitrary RR types or enumerate subdomains. Explicit hostname scope permits the current validated DNS answers for that exact hostname; the transport pins those answers rather than resolving again during connect.
 
 Results are observations, not proof of exploitability. A host absent from a later scan may simply have been unavailable. Confirm findings independently before making risk or remediation decisions.

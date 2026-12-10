@@ -123,6 +123,18 @@ def generate_report(
     else:
         lines.append("No TLS inspection was requested.")
     lines.append("")
+    operational_errors = scan.metadata.get("operational_errors", [])
+    lines.extend(["## Operational Errors and Incomplete Checks", ""])
+    if operational_errors:
+        for item in operational_errors:
+            lines.append(
+                f"- {_cell(item.get('component', 'inspection'))} "
+                f"for `{_cell(item.get('target') or item.get('url') or 'unknown target')}`: "
+                f"{_cell(item.get('error', 'unknown error'))}"
+            )
+    else:
+        lines.append("No operational errors were recorded.")
+    lines.append("")
     lines.extend(["## Security Findings", ""])
     if findings:
         severity_order = ("critical", "high", "medium", "low", "informational")
@@ -155,7 +167,7 @@ def generate_report(
             "",
             "## Conclusion",
             "",
-            "This report contains observations from the supplied Nmap XML and any explicitly requested HTTP inspections. "
+            "This report contains collected reconnaissance observations and any explicitly requested HTTP inspections. "
             "Missing security headers are informational findings and are not, by themselves, proof of a vulnerability.",
             "",
         ]

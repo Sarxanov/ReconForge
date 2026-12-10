@@ -63,21 +63,22 @@ def test_tls_inspection_keeps_certificate_verification_enabled():
     connection.version.return_value = "TLSv1.3"
     connection.__enter__.return_value = connection
     raw_socket = MagicMock()
-    raw_socket.__enter__.return_value = raw_socket
     context.wrap_socket.return_value = connection
     with (
+        patch.object(ScopeManager, "resolve", return_value={"192.0.2.10"}),
         patch("reconforge.modules.web.tls.ssl.create_default_context", return_value=context),
-        patch("reconforge.modules.web.tls.socket.create_connection", return_value=raw_socket),
+        patch("reconforge.modules.web.tls.connect_numeric", return_value=raw_socket),
     ):
         result = inspect_tls("https://example.test/", scope, confirmed=True)
     assert result.certificate_verified is True
     assert result.hostname_matches is True
     assert result.tls_version == "TLSv1.3"
     context.wrap_socket.assert_called_once_with(raw_socket, server_hostname="example.test")
+    assert result.endpoint_address == "192.0.2.10"
 
 
 def test_tls_inspection_requires_confirmation_before_connecting():
-    with patch("reconforge.modules.web.tls.socket.create_connection") as connect:
+    with patch("reconforge.modules.web.tls.connect_numeric") as connect:
         with pytest.raises(ScopeError, match="confirmation"):
             inspect_tls("https://example.test/", ScopeManager(["example.test"]))
     connect.assert_not_called()
@@ -88,10 +89,10 @@ def test_tls_verification_failure_is_an_inspection_error_not_a_finding():
     context = MagicMock()
     context.wrap_socket.side_effect = ssl.SSLCertVerificationError("hostname mismatch")
     raw_socket = MagicMock()
-    raw_socket.__enter__.return_value = raw_socket
     with (
+        patch.object(ScopeManager, "resolve", return_value={"192.0.2.10"}),
         patch("reconforge.modules.web.tls.ssl.create_default_context", return_value=context),
-        patch("reconforge.modules.web.tls.socket.create_connection", return_value=raw_socket),
+        patch("reconforge.modules.web.tls.connect_numeric", return_value=raw_socket),
     ):
         result = inspect_tls("example.test", scope, confirmed=True)
     assert result.certificate_verified is False
@@ -106,10 +107,10 @@ def test_tls_expiry_error_is_reported_without_disabling_verification():
         "certificate has expired"
     )
     raw_socket = MagicMock()
-    raw_socket.__enter__.return_value = raw_socket
     with (
+        patch.object(ScopeManager, "resolve", return_value={"192.0.2.10"}),
         patch("reconforge.modules.web.tls.ssl.create_default_context", return_value=context),
-        patch("reconforge.modules.web.tls.socket.create_connection", return_value=raw_socket),
+        patch("reconforge.modules.web.tls.connect_numeric", return_value=raw_socket),
     ):
         result = inspect_tls("example.test", scope, confirmed=True)
     assert result.expired is True
@@ -117,7 +118,7 @@ def test_tls_expiry_error_is_reported_without_disabling_verification():
 
 
 def test_tls_refuses_out_of_scope_target_before_connecting():
-    with patch("reconforge.modules.web.tls.socket.create_connection") as connect:
+    with patch("reconforge.modules.web.tls.connect_numeric") as connect:
         with pytest.raises(ScopeError):
             inspect_tls(
                 "https://outside.example/", ScopeManager(["example.test"]), confirmed=True

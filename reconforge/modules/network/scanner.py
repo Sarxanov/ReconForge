@@ -12,5 +12,7 @@ class NetworkScanner:
     def __init__(self, integration: NmapIntegration | None = None) -> None:
         self.integration = integration or NmapIntegration()
 
-    def run(self, targets, scope, *, confirmed=False):
-        return self.integration.scan(targets, scope, confirmed=confirmed)
+    def run(self, targets, scope, *, confirmed=False, timeout=600.0):
+        return self.integration.scan(
+            targets, scope, confirmed=confirmed, timeout=timeout
+        )

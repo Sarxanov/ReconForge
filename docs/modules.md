@@ -8,7 +8,7 @@ Uses the Nmap integration for explicitly scoped targets. Its fixed profile is `-
 
 ## `web.inspect`
 
-Makes one HTTP(S) GET request for an explicitly scoped URL. It has a bounded timeout and response read size, checks redirect scope, records response metadata, identifies passive header/HTML metadata hints, and runs security-header checks. TLS is a separate verified inspection. `web --dns` resolves a single authorized hostname.
+Makes one HTTP(S) GET request for an explicitly scoped URL. It has a bounded timeout and response read size, resolves and validates destination addresses once per hop, connects to pinned IP literals, and checks redirect scope. The original hostname is used for the HTTP Host header and TLS SNI/certificate checks. It records response metadata, identifies passive header/HTML metadata hints, and runs security-header checks. TLS is a separate verified inspection. `web --dns` resolves a single authorized hostname.
 
 ## Security checks
 

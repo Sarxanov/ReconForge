@@ -33,6 +33,8 @@ reconforge doctor
 python -m reconforge
 ```
 
+`reconforge doctor` reports Nmap as optional when it is not installed.
+
 ## Configuration
 
 `reconforge config init` creates `~/.config/reconforge/config.ini` with mode `0600`; it fails rather than overwriting. The default scope is loopback only. Assessment history is stored under `~/.local/share/reconforge/` with owner-only database file permissions, and newly created reports use mode `0600`. Paths can be changed explicitly in config or with a report command's `--output`.
