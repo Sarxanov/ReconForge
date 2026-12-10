@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
-from datetime import datetime, timezone
 import hashlib
 import json
 import logging
@@ -33,7 +32,7 @@ from .storage.database import Database
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="reconforge",
-        description="ReconForge 2.0 — THE PENTESTER'S SWISS ARMY KNIFE",
+        description="ReconForge 2.1 — THE PENTESTER'S SWISS ARMY KNIFE",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--config", help="Configuration file (default: ~/.config/reconforge/config.ini).")
@@ -192,7 +191,12 @@ def _run(args: argparse.Namespace) -> int:
         for target in config.targets:
             emit(f"  - {target}")
         for target in args.target or []:
-            emit(f"Validated: {config.scope.validate_target(target)}")
+            validated = (
+                config.scope.validate_url(target)
+                if target.lower().startswith(("http://", "https://"))
+                else config.scope.validate_target(target)
+            )
+            emit(f"Validated: {validated}")
         return 0
 
     if args.command == "inspect-http":
@@ -219,11 +223,19 @@ def _run(args: argparse.Namespace) -> int:
         targets = args.target or list(config.targets)
         if len(targets) > 256:
             raise NmapError("A scan is limited to 256 explicit targets")
-        checked = [config.scope.validate_target(target) for target in targets]
-        if not _confirm(checked, args.yes):
+        if any(target.lower().startswith(("http://", "https://")) for target in targets):
+            raise NmapError(
+                "Configured URL targets are web-only; select IP, CIDR, or hostname targets for Nmap"
+            )
+        if not _confirm(targets, args.yes):
             emit("Scan cancelled.")
             return 1
-        result = engine.scan_network(checked, confirmed=True)
+        prepared = [config.scope.resolve_target(target) for target in targets]
+        for target in prepared:
+            emit(f"Resolved scan destinations: {target.display}")
+        result = engine.scan_network(
+            prepared, confirmed=True, timeout=args.timeout
+        )
         emit(f"Assessment {result.scan_id} completed: {len(result.hosts)} host(s) observed.")
         return 0
 
@@ -248,6 +260,14 @@ def _run(args: argparse.Namespace) -> int:
                 )
                 for url in args.url
             ]
+            operational_errors = [
+                {"url": inspection.url, "error": inspection.error}
+                for inspection in http_results
+                if inspection.error
+            ]
+            if operational_errors:
+                result.status = "partial"
+                result.metadata["operational_errors"] = operational_errors
             result.findings.extend(
                 finding for inspection in http_results for finding in inspection.findings
             )
@@ -271,13 +291,13 @@ def _run(args: argparse.Namespace) -> int:
         )
         database.add_report(result.scan_id, str(destination))
         emit(f"Report written: {destination}")
-        return 0
+        return 1 if args.http and any(item.error for item in http_results) else 0
 
     if args.command == "web":
         if not config.web_enabled:
             raise RuntimeError("Web module is disabled in configuration")
         if args.dns:
-            target = config.scope.validate_target(args.dns)
+            target = args.dns
             if not _confirm([target], args.yes):
                 emit("DNS lookup cancelled.")
                 return 1
@@ -346,14 +366,23 @@ def _run(args: argparse.Namespace) -> int:
             )
             result.metadata["tls"] = asdict(tls_result)
             result.findings.extend(_tls_findings(tls_result))
+            if tls_result.error:
+                result.status = "partial"
+                result.metadata.setdefault("operational_errors", []).append(
+                    {"component": "tls", "target": url, "error": tls_result.error}
+                )
+                emit(f"TLS inspection warning: {tls_result.error}", file=sys.stderr)
         if inspection.error:
             result.status = "partial"
+            result.metadata.setdefault("operational_errors", []).append(
+                {"component": "http", "target": url, "error": inspection.error}
+            )
             emit(f"HTTP inspection warning: {inspection.error}", file=sys.stderr)
         engine.save_result(result)
         if inspection.status_code is not None:
             emit(f"Status: {inspection.status_code} · response {inspection.response_time_ms} ms")
         emit(f"Saved assessment: {result.scan_id}")
-        return 1 if inspection.error else 0
+        return 1 if inspection.error or (args.tls and tls_result.error) else 0
 
     if args.command == "assets":
         for asset in database.list_assets():
@@ -435,6 +464,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         return _run(args)
+    except KeyboardInterrupt:
+        print("Error: operation interrupted.", file=sys.stderr)
+        return 130
     except (
         FileNotFoundError,
         FileExistsError,

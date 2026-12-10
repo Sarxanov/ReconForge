@@ -1,4 +1,4 @@
-# ReconForge 2.0
+# ReconForge 2.1
 
 **THE PENTESTER'S SWISS ARMY KNIFE**
 
@@ -11,7 +11,7 @@ ReconForge is an assessment aid, not an exploitation framework. It does not impl
 - Import existing Nmap XML and preserve host, hostname, port state, and service metadata.
 - Optionally invoke Nmap with a fixed `-sV --version-light -T3` profile. Nmap targets must be configured in scope; every scan requires confirmation.
 - Inspect explicitly scoped HTTP(S) URLs with timeouts, an enforced response-size cap, scope-checked redirects, response metadata, passive technology hints, and security-header observations.
-- Resolve one authorized hostname at a time (system resolver A/AAAA results only).
+- Resolve one authorized hostname at a time (system resolver A/AAAA results only), validate all answers, and pin the resulting IP addresses for active connections.
 - Inspect HTTPS using the platform trust store; certificate verification is never disabled.
 - Store scans, assets, findings, and report paths in a versioned local SQLite database.
 - Compare observed assets, open services, and findings without claiming that an absent asset was removed.
@@ -113,6 +113,7 @@ reconforge scope [--target TARGET]
 reconforge scan [--target TARGET] [--timeout SECONDS] [--yes]
 reconforge analyze --input scan.xml [--format markdown|html|json]
 reconforge web (--url URL | --dns HOST) [--tls] [--yes]
+reconforge inspect-http --url URL [--timeout SECONDS] [--yes]
 reconforge assets
 reconforge report SCAN_ID [--format markdown|html|json]
 reconforge compare PREVIOUS_SCAN_ID CURRENT_SCAN_ID
@@ -172,7 +173,7 @@ python -m pytest
 bash -n scripts/reconforge.sh
 ```
 
-The tests use fixtures and mocks; they do not scan public systems or make live HTTP/TLS/DNS requests.
+Tests use fixtures and mocks for HTTP/TLS/DNS and Nmap subprocess behavior. An optional integration test runs Nmap against `127.0.0.1` only and skips when Nmap is not installed; no test scans a public or external network.
 
 ## Troubleshooting
 
@@ -184,7 +185,7 @@ The tests use fixtures and mocks; they do not scan public systems or make live H
 
 ## Security limitations
 
-Use the toolkit only within explicitly authorized scope. Nmap execution is fixed to a conservative service-detection profile and arbitrary scanner arguments/NSE scripts are not exposed. HTTP reads at most 64 KiB and follows only in-scope redirects. TLS inspection uses Python's default certificate verification. When verification fails, the certificate may not be available for complete date/issuer reporting; the failure is kept distinct from a confirmed finding. Legacy TLS protocol support is not probed separately. DNS collection uses the local resolver for A/AAAA address results and does not enumerate subdomains. Findings are observations and configuration indicators, not exploitability claims.
+Use the toolkit only within explicitly authorized scope. Nmap execution is fixed to a conservative service-detection profile and arbitrary scanner arguments/NSE scripts are not exposed. HTTP reads at most 64 KiB and follows only in-scope redirects. Each HTTP/TLS connection resolves the authorized URL once, validates the answer set, connects to a numeric pinned address, and retains the original hostname for HTTP Host, TLS SNI, and certificate checks. CIDR-only hostname authorization requires every answer to belong to the configured network. Legacy TLS protocol support is not probed separately. DNS collection uses the local resolver for A/AAAA address results and does not enumerate subdomains. Findings are observations and configuration indicators, not exploitability claims.
 
 For detailed authorization, trust, and safe-use guidance, see [docs/security.md](docs/security.md).
 

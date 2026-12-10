@@ -9,6 +9,7 @@ from .models import Asset, ScanResult
 from .registry import built_in_registry
 from ..config import Config
 from ..integrations.nmap import NmapError
+from .scope import ResolvedTarget
 from ..modules.security.checks import analyze_service_exposure
 from ..nmap_parser import parse_nmap_xml
 from ..storage.database import Database
@@ -31,7 +32,13 @@ class CoreEngine:
         self.database.save_scan(result)
         return result
 
-    def scan_network(self, targets: list[str], *, confirmed: bool = False) -> ScanResult:
+    def scan_network(
+        self,
+        targets: list[str | ResolvedTarget],
+        *,
+        confirmed: bool = False,
+        timeout: float = 600.0,
+    ) -> ScanResult:
         """Run the registered network scanner after centralized scope checks."""
         if not self.config.network_enabled:
             raise RuntimeError("Network module is disabled in configuration")
@@ -39,15 +46,27 @@ class CoreEngine:
             raise NmapError("Explicit confirmation is required before an active Nmap scan")
         if len(targets) > 256:
             raise NmapError("A scan is limited to 256 explicit targets")
-        checked = [self.config.scope.validate_target(target) for target in targets]
+        checked = [
+            target if isinstance(target, ResolvedTarget)
+            else self.config.scope.resolve_target(target)
+            for target in targets
+        ]
         try:
             result = self.registry.run(
-                "network.scan", checked, self.config.scope, confirmed=confirmed
+                "network.scan",
+                checked,
+                self.config.scope,
+                confirmed=confirmed,
+                timeout=timeout,
             )
         except NmapError as exc:
             failed = ScanResult(
                 scan_type="network",
-                targets=checked,
+                targets=[
+                    address
+                    for target in checked
+                    for address in target.addresses
+                ],
                 status="failed",
                 metadata={"error": str(exc)},
             )

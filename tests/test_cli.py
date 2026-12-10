@@ -1,4 +1,8 @@
 from reconforge.cli import main
+from reconforge.core.models import ScanResult
+from reconforge.http_inspector import HttpInspectionResult
+from reconforge.modules.web.tls import TLSInspectionResult
+from unittest.mock import patch
 
 
 def test_version_and_python_module_help(capsys):
@@ -6,7 +10,7 @@ def test_version_and_python_module_help(capsys):
         main(["--version"])
     except SystemExit as exc:
         assert exc.code == 0
-    assert "2.0.0" in capsys.readouterr().out
+    assert "2.1.0" in capsys.readouterr().out
     assert main([]) == 0
     assert "reconforge" in capsys.readouterr().out
 
@@ -46,3 +50,67 @@ def test_quiet_mode_suppresses_nonessential_history_output(tmp_path, capsys):
     )
     assert main(["--config", str(config), "--quiet", "history"]) == 0
     assert capsys.readouterr().out == ""
+
+
+def test_analyze_returns_nonzero_and_saves_partial_on_http_error(tmp_path):
+    config = tmp_path / "config.ini"
+    config.write_text(
+        "[general]\n"
+        f"output_directory = {tmp_path / 'reports'}\n"
+        f"database_path = {tmp_path / 'history.sqlite3'}\n"
+        "[scope]\ntargets = example.test\n"
+    )
+    inspection = HttpInspectionResult(
+        url="https://example.test/", error="connection timed out"
+    )
+    with patch("reconforge.cli.inspect_http_url", return_value=inspection):
+        exit_code = main(
+            [
+                "--config", str(config), "analyze", "--input",
+                "tests/fixtures/sample_scan.xml", "--http", "--yes",
+                "--url", "https://example.test/",
+            ]
+        )
+    assert exit_code == 1
+    from reconforge.storage.database import Database
+
+    scan = Database(tmp_path / "history.sqlite3").get_scan(
+        Database(tmp_path / "history.sqlite3").list_scans()[0]["scan_id"]
+    )
+    assert scan.status == "partial"
+    assert scan.metadata["operational_errors"][0]["error"] == "connection timed out"
+
+
+def test_web_returns_nonzero_for_tls_operational_error(tmp_path, capsys):
+    config = tmp_path / "config.ini"
+    config.write_text(
+        "[general]\n"
+        f"database_path = {tmp_path / 'history.sqlite3'}\n"
+        "[scope]\ntargets = example.test\n"
+    )
+    inspection = HttpInspectionResult(
+        url="https://example.test/",
+        final_url="https://example.test/",
+        status_code=200,
+    )
+    tls = TLSInspectionResult(
+        host="example.test", port=443, error="TLS handshake failed"
+    )
+    with (
+        patch("reconforge.cli.inspect_http_url", return_value=inspection),
+        patch("reconforge.cli.inspect_tls", return_value=tls),
+    ):
+        exit_code = main(
+            [
+                "--config", str(config), "web", "--url",
+                "https://example.test/", "--tls", "--yes",
+            ]
+        )
+    assert exit_code == 1
+    assert "TLS inspection warning" in capsys.readouterr().err
+
+
+def test_keyboard_interrupt_has_consistent_exit_code(monkeypatch, capsys):
+    monkeypatch.setattr("reconforge.cli._run", lambda _args: (_ for _ in ()).throw(KeyboardInterrupt))
+    assert main(["history"]) == 130
+    assert "interrupted" in capsys.readouterr().err
