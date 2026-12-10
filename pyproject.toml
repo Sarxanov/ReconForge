@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reconforge"
-version = "2.1.0"
+version = "2.1.1"
 description = "Scoped CLI reconnaissance and security assessment toolkit"
 readme = "README.md"
 requires-python = ">=3.10"

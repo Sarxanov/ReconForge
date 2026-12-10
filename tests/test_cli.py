@@ -1,8 +1,10 @@
+from types import SimpleNamespace
+from unittest.mock import patch
+
 from reconforge.cli import main
 from reconforge.core.models import ScanResult
 from reconforge.http_inspector import HttpInspectionResult
 from reconforge.modules.web.tls import TLSInspectionResult
-from unittest.mock import patch
 
 
 def test_version_and_python_module_help(capsys):
@@ -10,7 +12,7 @@ def test_version_and_python_module_help(capsys):
         main(["--version"])
     except SystemExit as exc:
         assert exc.code == 0
-    assert "2.1.0" in capsys.readouterr().out
+    assert "2.1.1" in capsys.readouterr().out
     assert main([]) == 0
     assert "reconforge" in capsys.readouterr().out
 
@@ -114,3 +116,37 @@ def test_keyboard_interrupt_has_consistent_exit_code(monkeypatch, capsys):
     monkeypatch.setattr("reconforge.cli._run", lambda _args: (_ for _ in ()).throw(KeyboardInterrupt))
     assert main(["history"]) == 130
     assert "interrupted" in capsys.readouterr().err
+
+
+def test_cli_core_engine_nmap_share_persistent_scope(tmp_path, capsys):
+    config = tmp_path / "config.ini"
+    config.write_text(
+        "[general]\n"
+        f"database_path = {tmp_path / 'history.sqlite3'}\n"
+        "[scope]\ntargets = 127.0.0.1\n"
+    )
+    nmap_xml = (
+        '<nmaprun scanner="nmap"><host><status state="up"/>'
+        '<address addr="127.0.0.1" addrtype="ipv4"/>'
+        '<ports><port protocol="tcp" portid="80"><state state="open"/>'
+        '<service name="http"/></port></ports></host></nmaprun>'
+    )
+    calls = [
+        SimpleNamespace(stdout="Nmap version 7.95", stderr=""),
+        SimpleNamespace(stdout=nmap_xml, stderr=""),
+    ]
+    with (
+        patch("reconforge.integrations.nmap.shutil.which", return_value="/usr/bin/nmap"),
+        patch("reconforge.integrations.nmap.subprocess.run", side_effect=calls) as run,
+    ):
+        exit_code = main(
+            [
+                "--config", str(config), "scan", "--target", "127.0.0.1",
+                "--yes",
+            ]
+        )
+
+    assert exit_code == 0
+    assert "completed" in capsys.readouterr().out
+    assert run.call_count == 2
+    assert run.call_args.args[0][-1] == "127.0.0.1"
