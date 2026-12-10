@@ -1,76 +1,457 @@
-
-"""Command-line interface for ReconForge."""
+"""ReconForge command-line interface."""
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
+from datetime import datetime, timezone
+import hashlib
+import json
 import logging
+from pathlib import Path
+import sqlite3
 import sys
+from urllib.parse import urlsplit
 
 from . import __version__
-from .http_inspector import HttpInspectionError, inspect_http_url
-from .nmap_parser import NmapParseError, parse_nmap_xml
+from .config import Config
+from .core.engine import CoreEngine
+from .core.exceptions import ConfigurationError, ScopeError
+from .core.models import Asset, Finding, ScanResult, Severity
+from .core.registry import built_in_registry
+from .http_inspector import HttpInspectionError, HttpInspectionResult, inspect_http_url
+from .integrations.nmap import NmapError, NmapIntegration
+from .modules.analysis.comparison import compare_scans
+from .modules.web.dns import resolve_authorized_target
+from .modules.web.tls import inspect_tls
 from .reporter import generate_report, write_report
+from .reporting.html import generate_html_report
+from .reporting.json_report import generate_json_report
+from .storage.database import Database
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="reconforge",
-        description="Parse Nmap XML and generate authorized reconnaissance reports.",
+        description="ReconForge 2.0 — THE PENTESTER'S SWISS ARMY KNIFE",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--config", help="Configuration file (default: ~/.config/reconforge/config.ini).")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable diagnostic logging.")
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument("-q", "--quiet", action="store_true", help="Suppress non-error output.")
+    commands = parser.add_subparsers(dest="command")
 
-    analyze = subparsers.add_parser("analyze", help="Analyze an Nmap XML scan.")
+    commands.add_parser("doctor", help="Check configuration and optional tool availability.")
+    commands.add_parser("modules", help="List trusted built-in modules and their status.")
+
+    scope = commands.add_parser("scope", help="Show configured scope or validate a target.")
+    scope.add_argument("--target", action="append", help="Target to validate; may be supplied more than once.")
+
+    scan = commands.add_parser("scan", help="Run a confirmed, scoped Nmap service scan.")
+    scan.add_argument("--target", action="append", help="Configured in-scope target; defaults to all configured targets.")
+    scan.add_argument("--timeout", type=float, default=600.0, help="Nmap timeout (maximum 3600 seconds).")
+    scan.add_argument("--yes", action="store_true", help="Confirm the displayed authorized targets.")
+
+    analyze = commands.add_parser("analyze", help="Import Nmap XML and generate a report.")
     analyze.add_argument("-i", "--input", required=True, help="Path to Nmap XML input.")
-    analyze.add_argument("-o", "--output", default="reports", help="Report output directory.")
-    analyze.add_argument("--url", action="append", default=[], help="Explicit authorized HTTP(S) URL to inspect.")
-    analyze.add_argument("--http", action="store_true", help="Opt in to inspection of the supplied --url values.")
-    analyze.add_argument("--timeout", type=float, default=10.0, help="HTTP timeout in seconds (default: 10).")
+    analyze.add_argument("-o", "--output", help="Report directory (defaults to configured output directory).")
+    analyze.add_argument("--format", choices=("markdown", "html", "json"), default="markdown")
+    analyze.add_argument("--url", action="append", default=[], help="Explicit in-scope URL for optional HTTP inspection.")
+    analyze.add_argument("--http", action="store_true", help="Opt in to inspection of supplied --url values.")
+    analyze.add_argument("--timeout", type=float, default=10.0, help="HTTP timeout in seconds.")
+    analyze.add_argument("--yes", action="store_true", help="Confirm all displayed HTTP targets.")
     analyze.add_argument("--force", action="store_true", help="Overwrite an existing report.")
 
-    inspect = subparsers.add_parser("inspect-http", help="Inspect one explicitly supplied HTTP(S) URL.")
-    inspect.add_argument("--url", required=True, help="Explicit authorized HTTP(S) URL.")
-    inspect.add_argument("--timeout", type=float, default=10.0, help="Request timeout in seconds.")
+    web = commands.add_parser("web", help="Inspect one explicitly authorized web/DNS target.")
+    web_target = web.add_mutually_exclusive_group(required=True)
+    web_target.add_argument("--url", help="Explicit in-scope HTTP(S) URL.")
+    web_target.add_argument("--dns", help="Resolve one explicitly in-scope hostname.")
+    web.add_argument("--tls", action="store_true", help="Also inspect HTTPS certificate and negotiated TLS.")
+    web.add_argument("--timeout", type=float, default=10.0, help="HTTP timeout in seconds.")
+    web.add_argument("--yes", action="store_true", help="Confirm the displayed target.")
+
+    legacy_http = commands.add_parser(
+        "inspect-http", help="Compatibility alias for one explicit web inspection."
+    )
+    legacy_http.add_argument("--url", required=True, help="Explicit in-scope HTTP(S) URL.")
+    legacy_http.add_argument("--timeout", type=float, default=10.0)
+    legacy_http.add_argument("--yes", action="store_true")
+
+    commands.add_parser("assets", help="List assets observed in saved assessments.")
+
+    report = commands.add_parser("report", help="Render a saved assessment in Markdown, HTML, or JSON.")
+    report.add_argument("scan_id", help="Assessment identifier from `reconforge history`.")
+    report.add_argument("--format", choices=("markdown", "html", "json"), default="markdown")
+    report.add_argument("-o", "--output", help="Report directory (defaults to configured output directory).")
+    report.add_argument("--force", action="store_true", help="Overwrite an existing report.")
+
+    compare = commands.add_parser("compare", help="Compare two saved assessment results.")
+    compare.add_argument("previous_scan_id")
+    compare.add_argument("current_scan_id")
+
+    commands.add_parser("history", help="List locally saved assessments.")
+
+    config = commands.add_parser("config", help="Inspect, initialize, or validate configuration.")
+    config_commands = config.add_subparsers(dest="config_action", required=True)
+    config_commands.add_parser("show", help="Display effective configuration.")
+    config_commands.add_parser("init", help="Create a private default config without overwriting.")
+    config_commands.add_parser("validate", help="Validate the selected configuration file.")
     return parser
 
 
+def _confirm(targets: list[str], yes: bool) -> bool:
+    print("Authorized targets for this operation:")
+    for target in targets:
+        print(f"  - {target}")
+    if yes:
+        return True
+    try:
+        return input("Proceed? [y/N] ").strip().lower() in {"y", "yes"}
+    except EOFError:
+        return False
+
+
+def _render(scan: ScanResult, fmt: str, http_results=()) -> str:
+    if fmt == "html":
+        return generate_html_report(scan)
+    if fmt == "json":
+        return generate_json_report(scan)
+    return generate_report(scan, http_results)
+
+
+def _write_assessment_report(
+    scan: ScanResult,
+    fmt: str,
+    output: str | None,
+    force: bool,
+    http_results=(),
+) -> Path:
+    extension = {"markdown": "md", "html": "html", "json": "json"}[fmt]
+    directory = output or "reports"
+    return write_report(
+        _render(scan, fmt, http_results),
+        output_directory=directory,
+        filename=f"reconforge-{scan.scan_id}.{extension}",
+        overwrite=force,
+    )
+
+
 def _run(args: argparse.Namespace) -> int:
+    if args.command is None:
+        build_parser().print_help()
+        return 0
+
+    def emit(*values, **kwargs) -> None:
+        if not args.quiet or kwargs.get("file") is sys.stderr:
+            print(*values, **kwargs)
+
+    config = Config.load(args.config)
+    database = Database(config.database_path)
+
+    if args.command == "config":
+        if args.config_action == "init":
+            destination = config.initialize_file()
+            emit(f"Configuration created: {destination}")
+        elif args.config_action == "validate":
+            emit(f"Configuration is valid: {config.path}")
+        else:
+            emit(f"Path: {config.path}")
+            emit(f"Authorized targets: {', '.join(config.targets)}")
+            emit(f"Require confirmation: {str(config.require_confirmation).lower()}")
+            emit(f"Output directory: {config.output_directory}")
+            emit(f"Database: {config.database_path}")
+            emit(f"Network enabled: {str(config.network_enabled).lower()}")
+            emit(f"Web enabled: {str(config.web_enabled).lower()}")
+        return 0
+
+    if args.command == "doctor":
+        emit("RECONFORGE")
+        emit(f"THE PENTESTER'S SWISS ARMY KNIFE · v{__version__}")
+        emit(f"Python: {sys.version.split()[0]}")
+        emit(f"Configuration: {config.path} ({'present' if config.path.exists() else 'defaults in use'})")
+        try:
+            version = NmapIntegration().detect()
+            emit(f"Nmap: {version.version}")
+        except NmapError as exc:
+            emit(f"Nmap: unavailable ({exc})")
+            emit("XML import, web inspection, and report features remain available.")
+        return 0
+
+    if args.command == "modules":
+        for entry in built_in_registry(config).entries():
+            module = entry.module
+            emit(
+                f"{module.name:<18} {module.category:<10} "
+                f"{'enabled' if entry.enabled else 'disabled':<8} "
+                f"v{module.version} — {module.description}"
+            )
+        return 0
+
+    if args.command == "scope":
+        emit("Configured authorized targets:")
+        for target in config.targets:
+            emit(f"  - {target}")
+        for target in args.target or []:
+            emit(f"Validated: {config.scope.validate_target(target)}")
+        return 0
+
     if args.command == "inspect-http":
-        result = inspect_http_url(args.url, timeout=args.timeout)
-        if result.status_code is not None:
-            print(f"URL: {result.url}\nStatus: {result.status_code}")
-        if result.missing_security_headers:
-            print("Missing headers: " + ", ".join(result.missing_security_headers))
-        if result.error:
-            print(f"Error: {result.error}", file=sys.stderr)
+        if not config.web_enabled:
+            raise RuntimeError("Web module is disabled in configuration")
+        url = config.scope.validate_url(args.url)
+        if not _confirm([url], args.yes):
+            emit("HTTP inspection cancelled.")
+            return 1
+        inspection = inspect_http_url(
+            url, timeout=args.timeout, scope=config.scope, confirmed=True
+        )
+        if inspection.status_code is not None:
+            emit(f"URL: {inspection.url}\nStatus: {inspection.status_code}")
+        if inspection.missing_security_headers:
+            emit("Missing headers: " + ", ".join(inspection.missing_security_headers))
+        if inspection.error:
+            emit(f"Error: {inspection.error}", file=sys.stderr)
             return 1
         return 0
 
-    if args.http and not args.url:
-        raise HttpInspectionError("--http requires at least one explicit --url")
-    scan = parse_nmap_xml(args.input)
-    http_results = (
-        [inspect_http_url(url, timeout=args.timeout) for url in args.url]
-        if args.http
-        else []
-    )
-    report = generate_report(scan, http_results)
-    destination = write_report(report, args.output, overwrite=args.force)
-    print(f"Report written to {destination}")
-    return 0
+    engine = CoreEngine(config, database)
+    if args.command == "scan":
+        targets = args.target or list(config.targets)
+        if len(targets) > 256:
+            raise NmapError("A scan is limited to 256 explicit targets")
+        checked = [config.scope.validate_target(target) for target in targets]
+        if not _confirm(checked, args.yes):
+            emit("Scan cancelled.")
+            return 1
+        result = engine.scan_network(checked, confirmed=True)
+        emit(f"Assessment {result.scan_id} completed: {len(result.hosts)} host(s) observed.")
+        return 0
+
+    if args.command == "analyze":
+        if args.http and not args.url:
+            raise HttpInspectionError("--http requires at least one explicit --url")
+        if args.http and len(args.url) > 20:
+            raise HttpInspectionError("A single analysis can inspect at most 20 URLs")
+        http_results: list[HttpInspectionResult] = []
+        if args.http:
+            if not config.web_enabled:
+                raise RuntimeError("Web module is disabled in configuration")
+            urls = [config.scope.validate_url(url) for url in args.url]
+            if not _confirm(urls, args.yes):
+                emit("HTTP inspection cancelled.")
+                return 1
+        result = engine.import_nmap_xml(args.input)
+        if args.http:
+            http_results = [
+                inspect_http_url(
+                    url, timeout=args.timeout, scope=config.scope, confirmed=True
+                )
+                for url in args.url
+            ]
+            result.findings.extend(
+                finding for inspection in http_results for finding in inspection.findings
+            )
+            result.metadata["http_inspections"] = [
+                {
+                    "url": item.url,
+                    "final_url": item.final_url,
+                    "status_code": item.status_code,
+                    "headers": item.headers,
+                    "response_time_ms": item.response_time_ms,
+                    "content_type": item.content_type,
+                    "server": item.server,
+                    "technologies": item.technologies,
+                    "error": item.error,
+                }
+                for item in http_results
+            ]
+            engine.save_result(result)
+        destination = _write_assessment_report(
+            result, args.format, args.output or config.output_directory, args.force, http_results
+        )
+        database.add_report(result.scan_id, str(destination))
+        emit(f"Report written: {destination}")
+        return 0
+
+    if args.command == "web":
+        if not config.web_enabled:
+            raise RuntimeError("Web module is disabled in configuration")
+        if args.dns:
+            target = config.scope.validate_target(args.dns)
+            if not _confirm([target], args.yes):
+                emit("DNS lookup cancelled.")
+                return 1
+            addresses = resolve_authorized_target(
+                target, config.scope, confirmed=True
+            )
+            emit(f"{target}: {', '.join(addresses)}")
+            result = ScanResult(
+                scan_type="dns",
+                targets=[target],
+                assets=[
+                    Asset(
+                        id=f"{target}/{address}",
+                        address=address,
+                        hostname=target,
+                        asset_type="dns",
+                        metadata={"record_type": "A_or_AAAA"},
+                    )
+                    for address in addresses
+                ],
+                metadata={"dns": {"hostname": target, "addresses": addresses}},
+            )
+            engine.save_result(result)
+            emit(f"Saved assessment: {result.scan_id}")
+            return 0
+        url = config.scope.validate_url(args.url)
+        if args.tls and not url.lower().startswith("https://"):
+            raise ValueError("--tls requires an https:// URL")
+        if not _confirm([url], args.yes):
+            emit("Web inspection cancelled.")
+            return 1
+        inspection = inspect_http_url(
+            url, timeout=args.timeout, scope=config.scope, confirmed=True
+        )
+        hostname = urlsplit(url).hostname or ""
+        result = ScanResult(
+            scan_type="web",
+            targets=[url],
+            findings=list(inspection.findings),
+            metadata={
+                "http": {
+                    "url": inspection.url,
+                    "final_url": inspection.final_url,
+                    "status_code": inspection.status_code,
+                    "headers": inspection.headers,
+                    "response_time_ms": inspection.response_time_ms,
+                    "content_type": inspection.content_type,
+                    "server": inspection.server,
+                    "technologies": inspection.technologies,
+                    "error": inspection.error,
+                }
+            },
+            assets=[
+                Asset(
+                    id=url,
+                    address=hostname,
+                    hostname=hostname,
+                    asset_type="web",
+                    metadata={"url": url},
+                )
+            ],
+        )
+        if args.tls:
+            tls_result = inspect_tls(
+                url, config.scope, timeout=min(args.timeout, 30), confirmed=True
+            )
+            result.metadata["tls"] = asdict(tls_result)
+            result.findings.extend(_tls_findings(tls_result))
+        if inspection.error:
+            result.status = "partial"
+            emit(f"HTTP inspection warning: {inspection.error}", file=sys.stderr)
+        engine.save_result(result)
+        if inspection.status_code is not None:
+            emit(f"Status: {inspection.status_code} · response {inspection.response_time_ms} ms")
+        emit(f"Saved assessment: {result.scan_id}")
+        return 1 if inspection.error else 0
+
+    if args.command == "assets":
+        for asset in database.list_assets():
+            emit(f"{asset['address']:<40} {asset['hostname']}")
+        return 0
+
+    if args.command == "history":
+        scans = database.list_scans()
+        if not scans:
+            emit("No assessments found.")
+        for scan in scans:
+            emit(
+                f"{scan['scan_id']}  {scan['start_time']}  {scan['scan_type']}  "
+                f"{scan['status']}  {', '.join(scan['targets'])}"
+            )
+        return 0
+
+    if args.command == "compare":
+        previous = database.get_scan(args.previous_scan_id)
+        current = database.get_scan(args.current_scan_id)
+        emit(json.dumps(compare_scans(previous, current), indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "report":
+        result = database.get_scan(args.scan_id)
+        destination = _write_assessment_report(
+            result, args.format, args.output or config.output_directory, args.force
+        )
+        database.add_report(result.scan_id, str(destination))
+        emit(f"Report written: {destination}")
+        return 0
+
+    raise ValueError(f"Unknown command: {args.command}")
+
+
+def _tls_findings(result) -> list[Finding]:
+    findings: list[Finding] = []
+    if result.expired:
+        findings.append(
+            Finding(
+                id=_tls_id(result.host, "expired"),
+                title="TLS certificate is expired",
+                description="The verified certificate validity period has ended.",
+                severity=Severity.MEDIUM,
+                category="tls",
+                affected_asset=result.host,
+                evidence=f"Certificate notAfter: {result.not_after}",
+                recommendation="Renew the certificate and verify automated renewal.",
+                confidence="observed",
+            )
+        )
+    if result.hostname_matches is False:
+        findings.append(
+            Finding(
+                id=_tls_id(result.host, "hostname"),
+                title="TLS certificate hostname verification failed",
+                description="The presented certificate did not verify for the requested hostname.",
+                severity=Severity.MEDIUM,
+                category="tls",
+                affected_asset=result.host,
+                evidence=result.error,
+                recommendation="Install a certificate with a subject alternative name matching the requested hostname.",
+                confidence="observed",
+            )
+        )
+    return findings
+
+
+def _tls_id(host: str, check: str) -> str:
+    return "tls-" + hashlib.sha256(f"{host}|{check}".encode()).hexdigest()[:16]
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.WARNING,
+        format="%(levelname)s: %(message)s",
+    )
     try:
         return _run(args)
-    except (FileNotFoundError, NmapParseError, HttpInspectionError, FileExistsError, ValueError) as exc:
-        parser.error(str(exc))
-    return 2
+    except (
+        FileNotFoundError,
+        FileExistsError,
+        HttpInspectionError,
+        NmapError,
+        ScopeError,
+        ConfigurationError,
+        sqlite3.Error,
+        KeyError,
+        ValueError,
+        RuntimeError,
+        OSError,
+    ) as exc:
+        if args.verbose:
+            logging.exception("Command failed")
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

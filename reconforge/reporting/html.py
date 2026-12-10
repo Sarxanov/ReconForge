@@ -1,0 +1,117 @@
+"""Self-contained, escaped HTML assessment report."""
+
+from __future__ import annotations
+
+from html import escape
+
+from ..core.models import ScanResult
+
+
+def generate_html_report(scan: ScanResult) -> str:
+    """Render a responsive dark-theme report without remote dependencies."""
+    hosts = []
+    for host in scan.hosts:
+        no_ports = '<tr><td colspan="6">No ports reported</td></tr>'
+        ports = [
+            f"<tr><td>{port.number if port.number is not None else ''}</td>"
+            f"<td>{escape(port.protocol)}</td><td>{escape(port.state)}</td>"
+            f"<td>{escape(port.service)}</td><td>{escape(port.product)}</td>"
+            f"<td>{escape(port.version)}</td></tr>"
+            for port in host.ports
+        ]
+        hosts.append(
+            f"<article class=\"card\"><h3>{escape(host.address)}</h3>"
+            f"<p>Host state: {escape(host.state)}"
+            f"{' · ' + escape(', '.join(host.hostnames)) if host.hostnames else ''}</p>"
+            "<table><thead><tr><th>Port</th><th>Protocol</th><th>State</th>"
+            "<th>Service</th><th>Product</th><th>Version</th></tr></thead>"
+            f"<tbody>{''.join(ports) or no_ports}</tbody></table></article>"
+        )
+    findings = []
+    for finding in scan.findings:
+        findings.append(
+            f"<article class=\"finding {escape(finding.severity.value)}\">"
+            f"<h3>{escape(finding.title)} <span>{escape(finding.severity.value.upper())}</span></h3>"
+            f"<p>{escape(finding.description)}</p><p><strong>Asset:</strong> "
+            f"{escape(finding.affected_asset)}</p><p><strong>Evidence:</strong> "
+            f"{escape(finding.evidence)}</p><p><strong>Recommendation:</strong> "
+            f"{escape(finding.recommendation)}</p></article>"
+        )
+    counts = {
+        severity: sum(finding.severity.value == severity for finding in scan.findings)
+        for severity in ("critical", "high", "medium", "low", "informational")
+    }
+    rows = "".join(
+        f"<tr><th>{severity.title()}</th><td>{count}</td></tr>"
+        for severity, count in counts.items()
+    )
+    web_observations = scan.metadata.get("http_inspections", [])
+    if not web_observations and isinstance(scan.metadata.get("http"), dict):
+        web_observations = [scan.metadata["http"]]
+    web_cards = "".join(
+        "<article class=\"card\"><h3>" + escape(str(item.get("url") or ""))
+        + "</h3><p>Status: " + escape(str(item.get("status_code") or "unknown"))
+        + " · Content type: " + escape(str(item.get("content_type") or "unknown"))
+        + "</p><p>Server: " + escape(str(item.get("server") or "not disclosed"))
+        + "</p><p>Final URL: " + escape(str(item.get("final_url") or ""))
+        + "</p></article>"
+        for item in web_observations
+    )
+    tls = scan.metadata.get("tls")
+    tls_card = ""
+    if isinstance(tls, dict):
+        tls_card = (
+            "<article class=\"card\"><h3>TLS inspection</h3><p>Host: "
+            + escape(str(tls.get("host") or "unknown"))
+            + " · Version: " + escape(str(tls.get("tls_version") or "unknown"))
+            + "</p><p>Certificate verified: "
+            + escape(str(tls.get("certificate_verified") if tls.get("certificate_verified") is not None else "unknown"))
+            + " · Certificate expired: "
+            + escape(str(tls.get("expired") if tls.get("expired") is not None else "unknown"))
+            + " · Hostname matches: "
+            + escape(str(tls.get("hostname_matches") if tls.get("hostname_matches") is not None else "unknown"))
+            + "</p><p>Subject: " + escape(str(tls.get("certificate_subject") or "unknown"))
+            + "</p><p>Issuer: " + escape(str(tls.get("certificate_issuer") or "unknown"))
+            + "</p><p>Validity: " + escape(str(tls.get("not_before") or "unknown"))
+            + " – " + escape(str(tls.get("not_after") or "unknown"))
+            + "</p><p>Error: " + escape(str(tls.get("error") or "none")) + "</p></article>"
+        )
+    dns = scan.metadata.get("dns")
+    dns_card = ""
+    if isinstance(dns, dict):
+        dns_card = (
+            "<article class=\"card\"><h3>DNS resolution</h3><p>"
+            + escape(str(dns.get("hostname") or ""))
+            + "</p><p>" + escape(", ".join(str(item) for item in dns.get("addresses", [])))
+            + "</p></article>"
+        )
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ReconForge Assessment {escape(scan.scan_id)}</title>
+<style>
+:root{{color-scheme:dark;--bg:#111018;--panel:#1b1825;--text:#eeeaf5;--muted:#b7afc8;--accent:#a779ff;--border:#383044}}
+*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--text);font:16px/1.55 system-ui,sans-serif}}
+main{{max-width:1120px;margin:auto;padding:2rem}}h1,h2{{color:var(--accent)}}h1{{margin-bottom:.2rem}}h2{{margin-top:2rem}}
+.muted{{color:var(--muted)}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:1rem}}
+.card,.finding{{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:1rem;margin:1rem 0;overflow-wrap:anywhere}}
+table{{border-collapse:collapse;width:100%;margin-top:.75rem}}th,td{{border-bottom:1px solid var(--border);padding:.55rem;text-align:left}}
+.finding span{{float:right;color:var(--accent)}}.high span,.critical span{{color:#ff8585}}.medium span{{color:#ffd27d}}
+@media(max-width:600px){{main{{padding:1rem}}table{{font-size:.85rem}}}}
+</style></head><body><main>
+<h1>RECONFORGE</h1><p class="muted">THE PENTESTER'S SWISS ARMY KNIFE · Assessment report</p>
+<section class="grid"><article class="card"><strong>Assessment</strong><p>{escape(scan.scan_id)}</p></article>
+<article class="card"><strong>Type / status</strong><p>{escape(scan.scan_type)} / {escape(scan.status)}</p></article>
+<article class="card"><strong>Scope</strong><p>{escape(', '.join(scan.targets) or 'Not recorded')}</p></article>
+<article class="card"><strong>Assets / findings</strong><p>{len(scan.assets)} / {len(scan.findings)}</p></article></section>
+<p class="muted">Started: {escape(scan.start_time or 'not recorded')} · Completed: {escape(scan.end_time or 'not recorded')}</p>
+<h2>Executive summary</h2><p>Observed {len(scan.assets)} asset(s) and {len(scan.findings)} finding(s). Findings describe collected evidence and are not proof of exploitability.</p>
+<h2>Severity breakdown</h2><table><tbody>{rows}</tbody></table>
+<h2>Discovered assets and services</h2>{''.join(hosts) or '<p>No hosts were recorded.</p>'}
+<h2>Web observations</h2>{web_cards or '<p>No web observations were recorded.</p>'}
+{dns_card}
+<h2>TLS observations</h2>{tls_card or '<p>No TLS inspection was recorded.</p>'}
+<h2>Security findings</h2>{''.join(findings) or '<p>No findings were recorded.</p>'}
+<h2>Limitations</h2><p>Results reflect only collected observations. Missing assets may simply have been unavailable during a later assessment; service and configuration observations do not establish exploitability.</p>
+<footer class="muted"><p>Generated by ReconForge 2.0.0. Validate all observations before remediation decisions.</p></footer>
+</main></body></html>
+"""

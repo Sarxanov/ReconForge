@@ -4,13 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reconforge"
-version = "1.0.0"
-description = "Modular network reconnaissance and reporting toolkit"
+version = "2.0.0"
+description = "Scoped CLI reconnaissance and security assessment toolkit"
 readme = "README.md"
 requires-python = ">=3.10"
-license = {file = "LICENSE"}
+license = "MIT"
 authors = [{name = "Tuncay Sarxanlı"}]
 dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=7.0"]
+
+[tool.setuptools.packages.find]
+include = ["reconforge*"]
 
 [project.scripts]
 reconforge = "reconforge.cli:main"
