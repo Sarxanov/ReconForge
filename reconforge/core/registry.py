@@ -59,11 +59,15 @@ class ModuleRegistry:
 def built_in_registry(config=None) -> ModuleRegistry:
     """Build the trusted module registry without scanning plugin directories."""
     from ..modules.network.scanner import NetworkScanner
+    from ..modules.web.dns import DNSResolver
     from ..modules.web.inspector import WebInspector
+    from ..modules.web.tls import TLSInspector
 
     registry = ModuleRegistry()
     network_enabled = getattr(config, "network_enabled", True)
     web_enabled = getattr(config, "web_enabled", True)
     registry.register(NetworkScanner(), enabled=network_enabled)
     registry.register(WebInspector(), enabled=web_enabled)
+    registry.register(DNSResolver(), enabled=web_enabled)
+    registry.register(TLSInspector(), enabled=web_enabled)
     return registry

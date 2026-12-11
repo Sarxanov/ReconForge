@@ -17,6 +17,11 @@ def test_parses_multiple_hosts_and_services():
     assert result.hosts[0].ports[0].service == "ssh"
     assert result.hosts[0].ports[0].extra_info == "protocol 2.0"
     assert result.hosts[1].ports == []
+    assert len(result.observations) == 4
+    assert len(result.evidence) == 4
+    assert all(item.evidence_ids for item in result.observations)
+    assert result.module_results[0].module == "nmap.xml.parse"
+    assert result.module_results[0].status == "completed"
 
 
 def test_missing_attributes_are_safe(tmp_path):

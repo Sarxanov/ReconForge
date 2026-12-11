@@ -11,6 +11,8 @@ def compare_scans(previous: ScanResult, current: ScanResult) -> dict[str, object
     new_assets = {asset.address: asset for asset in current.assets}
     old_services = _services(previous)
     new_services = _services(current)
+    old_host_states = {host.address: host.state for host in previous.hosts}
+    new_host_states = {host.address: host.state for host in current.hosts}
     old_findings = {finding.id: finding for finding in previous.findings}
     new_findings = {finding.id: finding for finding in current.findings}
     common_findings = old_findings.keys() & new_findings.keys()
@@ -23,6 +25,15 @@ def compare_scans(previous: ScanResult, current: ScanResult) -> dict[str, object
             {"service": key, "before": old_services[key], "after": new_services[key]}
             for key in sorted(old_services.keys() & new_services.keys())
             if old_services[key] != new_services[key]
+        ],
+        "changed_host_states": [
+            {
+                "host": address,
+                "before": old_host_states[address],
+                "after": new_host_states[address],
+            }
+            for address in sorted(old_host_states.keys() & new_host_states.keys())
+            if old_host_states[address] != new_host_states[address]
         ],
         "new_findings": sorted(new_findings.keys() - old_findings.keys()),
         "resolved_findings": sorted(old_findings.keys() - new_findings.keys()),
@@ -37,6 +48,10 @@ def compare_scans(previous: ScanResult, current: ScanResult) -> dict[str, object
         ],
         "asset_absence_note": (
             "Assets absent from the newer assessment were not observed; this does not prove "
+            "that they were removed or are no longer available."
+        ),
+        "service_absence_note": (
+            "Services absent from the newer assessment were not observed; this does not prove "
             "that they were removed or are no longer available."
         ),
     }

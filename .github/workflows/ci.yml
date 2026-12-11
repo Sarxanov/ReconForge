@@ -32,6 +32,9 @@ jobs:
           reconforge --version
           reconforge --help
           python -m reconforge --help
-          for command in doctor modules scope scan analyze web assets report compare history inspect-http config; do
+          for flag in -A -scan -web -dns -tls -osint -vuln -map; do
+            reconforge "$flag" --help >/dev/null
+          done
+          for command in doctor modules analyze web assets report compare history inspect-http config; do
             reconforge "$command" --help >/dev/null
           done

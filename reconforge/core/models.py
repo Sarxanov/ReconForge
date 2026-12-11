@@ -80,6 +80,105 @@ class Asset:
 
 
 @dataclass
+class Evidence:
+    """Source material supporting one or more normalized observations."""
+
+    id: str
+    source: str
+    value: str
+    collected_at: str = field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+    def __post_init__(self) -> None:
+        if not self.id.strip() or not self.source.strip():
+            raise ValueError("Evidence requires a non-empty ID and source")
+
+
+@dataclass
+class Observation:
+    """A normalized, evidence-backed fact collected about an asset."""
+
+    id: str
+    asset_id: str
+    kind: str
+    value: dict[str, Any]
+    source: str
+    confidence: str = "observed"
+    evidence_ids: list[str] = field(default_factory=list)
+    observed_at: str = field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+    def __post_init__(self) -> None:
+        if not all(item.strip() for item in (self.id, self.asset_id, self.kind, self.source)):
+            raise ValueError("Observation requires an ID, asset, kind, and source")
+
+
+@dataclass
+class Relationship:
+    """Evidence-backed relationship between two observed entities."""
+
+    id: str
+    source_asset_id: str
+    target_asset_id: str
+    relationship_type: str
+    evidence_ids: list[str] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not all(
+            item.strip()
+            for item in (
+                self.id,
+                self.source_asset_id,
+                self.target_asset_id,
+                self.relationship_type,
+            )
+        ):
+            raise ValueError("Relationship endpoints and type must not be empty")
+
+
+@dataclass
+class ModuleResult:
+    """Execution status and structured output for one assessment module."""
+
+    module: str
+    status: str
+    started_at: str = ""
+    ended_at: str = ""
+    error: str = ""
+    summary: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.module.strip():
+            raise ValueError("Module result requires a module name")
+        if self.status not in {
+            "completed",
+            "partial",
+            "failed",
+            "skipped",
+            "unavailable",
+        }:
+            raise ValueError(f"Unsupported module result status: {self.status}")
+
+
+@dataclass
+class ReportMetadata:
+    """Provenance for a report generated from an assessment."""
+
+    format: str
+    path: str
+    generated_at: str = field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
+
+    def __post_init__(self) -> None:
+        if self.format not in {"markdown", "html", "json"} or not self.path.strip():
+            raise ValueError("Report metadata requires a supported format and path")
+
+
+@dataclass
 class Finding:
     """A structured security or configuration observation."""
 
@@ -96,6 +195,7 @@ class Finding:
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
     references: list[str] = field(default_factory=list)
+    evidence_ids: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -113,13 +213,18 @@ class ScanResult:
     targets: list[str] = field(default_factory=list)
     status: str = "completed"
     assets: list[Asset] = field(default_factory=list)
+    observations: list[Observation] = field(default_factory=list)
+    evidence: list[Evidence] = field(default_factory=list)
+    relationships: list[Relationship] = field(default_factory=list)
+    module_results: list[ModuleResult] = field(default_factory=list)
+    report_metadata: list[ReportMetadata] = field(default_factory=list)
     findings: list[Finding] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a stable JSON-compatible representation."""
         value = _json_value(self)
-        value["schema_version"] = 1
+        value["schema_version"] = 2
         return value
 
     def to_json(self, *, indent: int | None = 2) -> str:
@@ -139,12 +244,29 @@ class ScanResult:
             for host in value.get("hosts", [])
         ]
         assets = [Asset(**asset) for asset in value.get("assets", [])]
+        observations = [
+            Observation(**observation)
+            for observation in value.get("observations", [])
+        ]
+        evidence = [Evidence(**item) for item in value.get("evidence", [])]
+        relationships = [
+            Relationship(**relationship)
+            for relationship in value.get("relationships", [])
+        ]
+        module_results = [
+            ModuleResult(**result) for result in value.get("module_results", [])
+        ]
+        report_metadata = [
+            ReportMetadata(**report)
+            for report in value.get("report_metadata", [])
+        ]
         findings = [
             Finding(
                 **{
                     **finding,
                     "severity": Severity(finding["severity"]),
                     "references": finding.get("references", []),
+                    "evidence_ids": finding.get("evidence_ids", []),
                 }
             )
             for finding in value.get("findings", [])
@@ -154,7 +276,17 @@ class ScanResult:
             "scan_type", "end_time", "targets", "status", "metadata",
         }
         fields = {key: value[key] for key in allowed if key in value}
-        return cls(hosts=hosts, assets=assets, findings=findings, **fields)
+        return cls(
+            hosts=hosts,
+            assets=assets,
+            observations=observations,
+            evidence=evidence,
+            relationships=relationships,
+            module_results=module_results,
+            report_metadata=report_metadata,
+            findings=findings,
+            **fields,
+        )
 
 
 def _json_value(value: Any) -> Any:

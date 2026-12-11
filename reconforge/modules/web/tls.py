@@ -19,12 +19,15 @@ class TLSInspectionResult:
     port: int
     certificate_subject: str = ""
     certificate_issuer: str = ""
+    subject_alt_names: list[dict[str, str]] = field(default_factory=list)
     not_before: str = ""
     not_after: str = ""
     expired: bool | None = None
     hostname_matches: bool | None = None
     tls_version: str = ""
     certificate_verified: bool | None = None
+    chain_validated: bool | None = None
+    chain_certificate_count: int | None = None
     endpoint_address: str = ""
     resolved_addresses: list[str] = field(default_factory=list)
     error: str = ""
@@ -80,6 +83,10 @@ def inspect_tls(
                     result.certificate_issuer = _format_name(
                         certificate.get("issuer", ())
                     )
+                    result.subject_alt_names = [
+                        {"type": str(kind), "value": str(value)}
+                        for kind, value in certificate.get("subjectAltName", ())
+                    ]
                     result.not_before = certificate.get("notBefore", "")
                     result.not_after = certificate.get("notAfter", "")
                     if result.not_after:
@@ -90,11 +97,21 @@ def inspect_tls(
                     result.hostname_matches = True
                     result.tls_version = connection.version() or ""
                     result.certificate_verified = True
+                    result.chain_validated = True
+                    get_verified_chain = getattr(connection, "get_verified_chain", None)
+                    if callable(get_verified_chain):
+                        try:
+                            chain = get_verified_chain()
+                        except (OSError, ssl.SSLError):
+                            chain = None
+                        if chain is not None:
+                            result.chain_certificate_count = len(chain)
                     return result
             finally:
                 raw.close()
         except ssl.SSLCertVerificationError as exc:
             result.certificate_verified = False
+            result.chain_validated = False
             if "certificate has expired" in str(exc).lower():
                 result.expired = True
             result.hostname_matches = (
@@ -117,3 +134,24 @@ def _format_name(name) -> str:
         for group in name
         for key, value in group
     )
+
+
+class TLSInspector:
+    """Explicit registry adapter for verified TLS certificate inspection."""
+
+    name = "web.tls"
+    version = "2.0"
+    description = "Inspect one authorized HTTPS endpoint with verification enabled."
+    category = "tls"
+
+    def run(
+        self,
+        target: str,
+        scope: ScopeManager,
+        *,
+        timeout: float = 5.0,
+        confirmed: bool = False,
+    ) -> TLSInspectionResult:
+        return inspect_tls(
+            target, scope, timeout=timeout, confirmed=confirmed
+        )

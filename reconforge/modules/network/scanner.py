@@ -5,7 +5,7 @@ from ...integrations.nmap import NmapIntegration
 
 class NetworkScanner:
     name = "network.scan"
-    version = "1.0"
+    version = "2.0"
     description = "Conservative Nmap service inventory for authorized targets."
     category = "network"
 

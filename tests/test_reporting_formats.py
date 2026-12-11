@@ -1,6 +1,6 @@
 import json
 
-from reconforge.core.models import Finding, Host, Port, ScanResult, Severity
+from reconforge.core.models import Finding, Host, ModuleResult, Port, ScanResult, Severity
 from reconforge.reporter import generate_report, write_report
 from reconforge.reporting.html import generate_html_report
 from reconforge.reporting.json_report import generate_json_report
@@ -28,13 +28,23 @@ def test_all_formats_include_common_result_and_html_escapes_untrusted_data(tmp_p
                 "Review config",
             )
         ],
+        module_results=[
+            ModuleResult(
+                "offline.import",
+                "partial",
+                error="<script>incomplete</script>",
+            )
+        ],
     )
     markdown = generate_report(scan)
     html = generate_html_report(scan)
     encoded = generate_json_report(scan)
     assert "Open services: **1**" in markdown
+    assert "offline.import:** partial" in markdown
     assert "<script>" not in html
     assert "&lt;script&gt;" in html
+    assert "Module execution summary" in html
+    assert "&lt;script&gt;incomplete&lt;/script&gt;" in html
     assert json.loads(encoded)["scan_id"] == "format-test"
     destination = write_report("body", tmp_path, "one.md")
     assert destination.read_text() == "body"

@@ -48,15 +48,7 @@ def generate_html_report(scan: ScanResult) -> str:
     web_observations = scan.metadata.get("http_inspections", [])
     if not web_observations and isinstance(scan.metadata.get("http"), dict):
         web_observations = [scan.metadata["http"]]
-    web_cards = "".join(
-        "<article class=\"card\"><h3>" + escape(str(item.get("url") or ""))
-        + "</h3><p>Status: " + escape(str(item.get("status_code") or "unknown"))
-        + " · Content type: " + escape(str(item.get("content_type") or "unknown"))
-        + "</p><p>Server: " + escape(str(item.get("server") or "not disclosed"))
-        + "</p><p>Final URL: " + escape(str(item.get("final_url") or ""))
-        + "</p></article>"
-        for item in web_observations
-    )
+    web_cards = "".join(_render_web_item(item) for item in web_observations)
     tls = scan.metadata.get("tls")
     tls_card = ""
     if isinstance(tls, dict):
@@ -72,17 +64,38 @@ def generate_html_report(scan: ScanResult) -> str:
             + escape(str(tls.get("hostname_matches") if tls.get("hostname_matches") is not None else "unknown"))
             + "</p><p>Subject: " + escape(str(tls.get("certificate_subject") or "unknown"))
             + "</p><p>Issuer: " + escape(str(tls.get("certificate_issuer") or "unknown"))
+            + "</p><p>Subject alternative names: "
+            + escape(", ".join(
+                f"{item.get('type', '')}: {item.get('value', '')}"
+                for item in tls.get("subject_alt_names", [])
+            ) or "not available")
             + "</p><p>Validity: " + escape(str(tls.get("not_before") or "unknown"))
             + " – " + escape(str(tls.get("not_after") or "unknown"))
+            + "</p><p>Certificate chain validated: "
+            + escape(str(tls.get("chain_validated") if tls.get("chain_validated") is not None else "unknown"))
+            + " · Certificates observed: "
+            + escape(str(tls.get("chain_certificate_count") if tls.get("chain_certificate_count") is not None else "unknown"))
             + "</p><p>Error: " + escape(str(tls.get("error") or "none")) + "</p></article>"
         )
     dns = scan.metadata.get("dns")
     dns_card = ""
     if isinstance(dns, dict):
         dns_card = (
-            "<article class=\"card\"><h3>DNS resolution</h3><p>"
-            + escape(str(dns.get("hostname") or ""))
-            + "</p><p>" + escape(", ".join(str(item) for item in dns.get("addresses", [])))
+            "<article class=\"card\"><h3>DNS intelligence</h3><p>"
+            + escape(str(dns.get("hostname") or "")) + "</p><ul>"
+            + "".join(
+                "<li><strong>" + escape(str(item.get("type", "")))
+                + "</strong> " + escape(str(item.get("value", "")))
+                + " (TTL: " + escape(str(item.get("ttl") if item.get("ttl") is not None else "unknown"))
+                + ")</li>"
+                for item in dns.get("records", [])
+            )
+            + "</ul><p>Query statuses: "
+            + escape(", ".join(
+                f"{kind}={status}" for kind, status in dns.get("query_status", {}).items()
+            ))
+            + "</p><p>Errors: "
+            + escape("; ".join(str(item) for item in dns.get("errors", [])) or "none")
             + "</p></article>"
         )
     operational_errors = scan.metadata.get("operational_errors", [])
@@ -94,6 +107,38 @@ def generate_html_report(scan: ScanResult) -> str:
         + "</p></article>"
         for item in operational_errors
     )
+    module_cards = "".join(
+        "<article class=\"card\"><h3>" + escape(item.module)
+        + "</h3><p>Status: " + escape(item.status) + "</p>"
+        + "<p>Duration: " + escape(str(item.summary.get("duration_ms", "not recorded"))) + " ms"
+        + " · Observations: " + escape(str(item.summary.get("observation_count", "not recorded")))
+        + "</p>"
+        + ("<p>Error: " + escape(item.error) + "</p>" if item.error else "")
+        + "</article>"
+        for item in scan.module_results
+    )
+    comparison = scan.metadata.get("network_comparison")
+    comparison_card = ""
+    if isinstance(comparison, dict):
+        comparison_card = (
+            "<article class=\"card\"><h3>Historical network comparison</h3><pre>"
+            + escape(str(comparison))
+            + "</pre><p>"
+            + escape(str(comparison.get("asset_absence_note", "")))
+            + "</p><p>"
+            + escape(str(comparison.get("service_absence_note", "")))
+            + "</p></article>"
+        )
+    evidence_by_id = {item.id: item for item in scan.evidence}
+    evidence_cards = "".join(
+        _render_observation(observation, evidence_by_id)
+        for observation in scan.observations[:1000]
+    )
+    if len(scan.observations) > 1000:
+        evidence_cards += (
+            "<p>" + str(len(scan.observations) - 1000)
+            + " additional observations omitted from this report view.</p>"
+        )
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ReconForge Assessment {escape(scan.scan_id)}</title>
@@ -111,17 +156,85 @@ table{{border-collapse:collapse;width:100%;margin-top:.75rem}}th,td{{border-bott
 <section class="grid"><article class="card"><strong>Assessment</strong><p>{escape(scan.scan_id)}</p></article>
 <article class="card"><strong>Type / status</strong><p>{escape(scan.scan_type)} / {escape(scan.status)}</p></article>
 <article class="card"><strong>Scope</strong><p>{escape(', '.join(scan.targets) or 'Not recorded')}</p></article>
-<article class="card"><strong>Assets / findings</strong><p>{len(scan.assets)} / {len(scan.findings)}</p></article></section>
+<article class="card"><strong>Assets / findings</strong><p>{len(scan.assets)} / {len(scan.findings)}</p></article>
+<article class="card"><strong>Normalized observations</strong><p>{len(scan.observations)}</p></article></section>
 <p class="muted">Started: {escape(scan.start_time or 'not recorded')} · Completed: {escape(scan.end_time or 'not recorded')}</p>
 <h2>Executive summary</h2><p>Observed {len(scan.assets)} asset(s) and {len(scan.findings)} finding(s). Findings describe collected evidence and are not proof of exploitability.</p>
 <h2>Severity breakdown</h2><table><tbody>{rows}</tbody></table>
+<h2>Module execution summary</h2>{module_cards or '<p>No module execution status was recorded.</p>'}
 <h2>Discovered assets and services</h2>{''.join(hosts) or '<p>No hosts were recorded.</p>'}
 <h2>Web observations</h2>{web_cards or '<p>No web observations were recorded.</p>'}
 {dns_card}
 <h2>TLS observations</h2>{tls_card or '<p>No TLS inspection was recorded.</p>'}
+<h2>Historical network comparison</h2>{comparison_card or '<p>No prior comparable assessment was available.</p>'}
+<h2>Normalized observations and evidence</h2>{evidence_cards or '<p>No normalized observations were recorded.</p>'}
 <h2>Security findings</h2>{''.join(findings) or '<p>No findings were recorded.</p>'}
 <h2>Operational errors / incomplete checks</h2>{error_cards or '<p>No operational errors were recorded.</p>'}
 <h2>Limitations</h2><p>Results reflect only collected observations. Missing assets may simply have been unavailable during a later assessment; service and configuration observations do not establish exploitability.</p>
-<footer class="muted"><p>Generated by ReconForge 2.1.1. Validate all observations before remediation decisions.</p></footer>
+<footer class="muted"><p>Generated by ReconForge 3.0. Validate all observations before remediation decisions.</p></footer>
 </main></body></html>
 """
+
+
+def _render_web_item(item: dict) -> str:
+    cookies = "".join(
+        "<li>Cookie attributes only; name and value omitted: Secure="
+        + escape(str(cookie.get("secure")))
+        + ", HttpOnly=" + escape(str(cookie.get("httponly")))
+        + ", SameSite=" + escape(str(cookie.get("samesite") or "not set"))
+        + "</li>"
+        for cookie in item.get("cookies", [])
+    )
+    redirects = "".join(
+        "<li>" + escape(str(redirect.get("status"))) + " "
+        + escape(str(redirect.get("from", ""))) + " → "
+        + escape(str(redirect.get("to", ""))) + "</li>"
+        for redirect in item.get("redirect_chain", [])
+    )
+    metadata = "".join(
+        "<li>" + escape(name) + ": "
+        + escape(str(value.get("available", value.get("status", "unknown"))))
+        + (" — " + escape(str(value.get("error"))) if value.get("error") else "")
+        + "</li>"
+        for name, value in item.get("public_metadata", {}).items()
+    )
+    page_metadata = "".join(
+        "<li>" + escape(str(key)) + ": " + escape(str(value)) + "</li>"
+        for key, value in item.get("page_metadata", {}).items()
+    )
+    technologies = "".join(
+        "<li>" + escape(str(value.get("name", "")))
+        + " (confidence: " + escape(str(value.get("confidence", "unknown"))) + ")</li>"
+        for value in item.get("technologies", [])
+    )
+    return (
+        "<article class=\"card\"><h3>" + escape(str(item.get("url") or ""))
+        + "</h3><p>Status: " + escape(str(item.get("status_code") or "unknown"))
+        + " · Content type: " + escape(str(item.get("content_type") or "unknown"))
+        + " · Declared bytes: "
+        + escape(str(item.get("content_length") if item.get("content_length") is not None else "unknown"))
+        + " · HTTPS inspected: " + escape(str(item.get("https_inspected", False)))
+        + "</p><p>Server: " + escape(str(item.get("server") or "not disclosed"))
+        + "</p><p>Final URL: " + escape(str(item.get("final_url") or ""))
+        + "</p><ul>" + technologies + page_metadata + cookies + redirects + metadata
+        + "</ul></article>"
+    )
+
+
+def _render_observation(observation, evidence_by_id: dict[str, object]) -> str:
+    value = str(observation.value)
+    if len(value) > 500:
+        value = value[:497] + "..."
+    evidence_details = "; ".join(
+        f"{item} ({evidence_by_id[item].source}, {evidence_by_id[item].collected_at})"
+        for item in observation.evidence_ids
+        if item in evidence_by_id
+    ) or observation.source
+    return (
+        "<article class=\"card\"><h3>" + escape(observation.kind)
+        + "</h3><p>Asset: " + escape(observation.asset_id)
+        + " · Evidence: " + escape(evidence_details)
+        + " · Confidence: " + escape(observation.confidence)
+        + " · Observed: " + escape(observation.observed_at)
+        + "</p><pre>" + escape(value) + "</pre></article>"
+    )

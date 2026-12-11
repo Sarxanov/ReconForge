@@ -24,7 +24,7 @@ def test_scan_comparison_distinguishes_open_services_and_unobserved_assets():
 def test_registry_only_runs_registered_enabled_modules():
     registry = built_in_registry()
     assert {entry.module.name for entry in registry.entries()} == {
-        "network.scan", "web.inspect"
+        "network.scan", "web.inspect", "web.dns", "web.tls"
     }
     with pytest.raises(KeyError):
         registry.get("untrusted.plugin")
