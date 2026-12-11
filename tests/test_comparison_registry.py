@@ -1,6 +1,14 @@
 import pytest
 
-from reconforge.core.models import Asset, Finding, Host, Port, ScanResult, Severity
+from reconforge.core.models import (
+    Asset,
+    Finding,
+    Host,
+    Observation,
+    Port,
+    ScanResult,
+    Severity,
+)
 from reconforge.core.registry import ModuleRegistry, built_in_registry
 from reconforge.modules.analysis.comparison import compare_scans
 
@@ -34,6 +42,89 @@ def test_scan_comparison_distinguishes_open_services_and_unobserved_assets():
     assert result["findings_no_longer_observed"] == ["finding-old"]
     assert result["resolved_findings"] == []
     assert "does not prove" in result["finding_absence_note"]
+    assert result["first_observed_assets"] == ["192.0.2.2"]
+    assert result["newly_observed_assets"] == ["192.0.2.2"]
+    assert result["previously_observed_assets"] == []
+
+
+def test_comparison_uses_asset_identity_and_first_seen_history():
+    previous = ScanResult(
+        scan_id="previous",
+        start_time="2026-01-01T00:00:00+00:00",
+        targets=["192.0.2.0/24"],
+        assets=[
+            Asset("host-a", "192.0.2.10", asset_type="host"),
+            Asset("host-b", "192.0.2.10", asset_type="service"),
+        ],
+    )
+    current = ScanResult(
+        scan_id="current",
+        start_time="2026-01-03T00:00:00+00:00",
+        targets=["192.0.2.0/24"],
+        assets=[
+            Asset(
+                "host-a",
+                "192.0.2.10",
+                asset_type="host",
+                first_seen="2026-01-01T00:00:00+00:00",
+            ),
+            Asset(
+                "host-c",
+                "192.0.2.11",
+                asset_type="host",
+                first_seen="2026-01-01T00:00:00+00:00",
+            ),
+        ],
+    )
+
+    comparison = compare_scans(previous, current)
+
+    assert comparison["previously_observed_assets"] == ["192.0.2.10", "192.0.2.11"]
+    assert comparison["reobserved_assets"] == ["192.0.2.11"]
+    assert comparison["newly_observed_assets"] == ["192.0.2.11"]
+    assert comparison["first_observed_assets"] == []
+    assert comparison["no_longer_observed_assets"] == ["host-b"]
+    assert comparison["available"] is True
+
+
+def test_same_asset_repeated_assessment_is_not_reported_as_new():
+    asset = Asset(
+        "192.0.2.10",
+        "192.0.2.10",
+        asset_type="host",
+        first_seen="2026-01-01T00:00:00+00:00",
+    )
+    prior = ScanResult(
+        start_time="2026-01-01T00:00:00+00:00",
+        targets=["192.0.2.10"],
+        assets=[asset],
+        observations=[
+            Observation(
+                "old-observation",
+                asset.id,
+                "network.host_state",
+                {"state": "up"},
+                "nmap-xml",
+            )
+        ],
+    )
+    current = ScanResult(
+        start_time="2026-01-02T00:00:00+00:00",
+        targets=["192.0.2.10"],
+        assets=[
+            Asset(
+                "192.0.2.10",
+                "192.0.2.10",
+                asset_type="host",
+                first_seen="2026-01-01T00:00:00+00:00",
+            )
+        ],
+    )
+
+    comparison = compare_scans(prior, current)
+    assert comparison["new_assets"] == []
+    assert comparison["newly_observed_assets"] == []
+    assert comparison["previously_observed_assets"] == ["192.0.2.10"]
 
 
 def test_registry_only_runs_registered_enabled_modules():

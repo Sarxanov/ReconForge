@@ -6,6 +6,19 @@ from .models import ScanResult
 
 
 _NON_ERROR_STATUSES = {"skipped", "not_applicable", "unavailable"}
+_STATUS_DESCRIPTIONS = {
+    "completed": "Applicable checks completed.",
+    "partial": "Some applicable checks were incomplete.",
+    "failed": "The requested operation could not be completed.",
+    "skipped": "Intentionally not executed.",
+    "not_applicable": "Does not apply to this target.",
+    "unavailable": "Not provided in this release.",
+}
+
+
+def module_status_description(status: str) -> str:
+    """Describe module coverage without conflating state with operational error."""
+    return _STATUS_DESCRIPTIONS.get(status, "Status not recognized.")
 
 
 def operational_errors(scan: ScanResult) -> list[dict[str, str]]:

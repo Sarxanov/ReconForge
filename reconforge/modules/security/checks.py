@@ -19,8 +19,12 @@ _RECOMMENDATIONS = {
     "Referrer-Policy": "Use a policy that limits cross-origin referrer disclosure, such as strict-origin-when-cross-origin.",
     "Permissions-Policy": "Explicitly restrict browser features the application does not need.",
 }
-def analyze_security_headers(url: str, headers: dict[str, str]) -> list[Finding]:
+def analyze_security_headers(
+    url: str, headers: dict[str, str], *, response_status: int | None = 200
+) -> list[Finding]:
     """Report only present, empty, malformed, or weakly configured headers."""
+    if response_status is None or response_status >= 400:
+        return []
     values = {key.lower(): value.strip() for key, value in headers.items()}
     findings: list[Finding] = []
     for header in SECURITY_HEADERS:
@@ -45,8 +49,12 @@ def analyze_security_headers(url: str, headers: dict[str, str]) -> list[Finding]
     return findings
 
 
-def security_header_state(header: str, value: str | None) -> str:
+def security_header_state(
+    header: str, value: str | None, *, response_status: int | None = None
+) -> str:
     """Classify a successful response's header as absent, empty, malformed, or weak."""
+    if response_status is not None and response_status >= 400:
+        return "indeterminate_error_response"
     if value is None:
         return "absent"
     value = value.strip()
@@ -60,7 +68,7 @@ def security_header_state(header: str, value: str | None) -> str:
         for marker in ("no valid", "unexpected value", "does not use a recognized")
     ):
         return "malformed"
-    return "invalidly_configured"
+    return "weak"
 
 
 def attach_http_evidence(
@@ -133,17 +141,28 @@ def attach_http_evidence(
     header_evidence: dict[str, str] = {}
     for header in SECURITY_HEADERS:
         observed_value = values.get(header.lower())
+        observed_state = security_header_state(header, observed_value)
         state = (
             "not_applicable"
             if header == "Strict-Transport-Security"
             and parsed.scheme.lower() != "https"
-            else security_header_state(header, observed_value)
+            else security_header_state(
+                header,
+                observed_value,
+                response_status=inspection.status_code,
+            )
         )
         observation_value = {
             "header_name": header,
             "observed_value": observed_value,
             "state": state,
+            "observed_state": observed_state,
             "response_status": inspection.status_code,
+            "response_context": (
+                "HTTP error response; header configuration may belong to a proxy or error handler."
+                if inspection.status_code >= 400
+                else "HTTP response received."
+            ),
             "endpoint": endpoint,
             "observed_at": observed_at,
         }

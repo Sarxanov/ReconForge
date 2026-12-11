@@ -22,7 +22,7 @@ def test_empty_malformed_and_weak_header_values_remain_distinct_and_actionable()
     assert security_header_state("Strict-Transport-Security", "max-age=invalid") == "malformed"
     assert security_header_state(
         "Content-Security-Policy", "script-src 'unsafe-inline'"
-    ) == "invalidly_configured"
+    ) == "weak"
     findings = analyze_security_headers(
         "https://example.test/",
         {
@@ -83,7 +83,7 @@ def test_one_http_response_evidence_record_supports_multiple_header_observations
     assert len(saved.evidence) == 1
     assert all(finding.evidence_ids == [evidence_id] for finding in saved.findings)
     report = generate_report(saved)
-    assert "Header: Content-Security-Policy" in report
+    assert "header: Content-Security-Policy" in report
     assert "script-src 'unsafe-inline'" in report
     assert "HTTP status: 200" in report
 
@@ -119,6 +119,46 @@ def test_absent_headers_are_recorded_only_after_a_successful_response():
     assert len(missing) == 1
     assert missing[0].value["state"] == "absent"
     assert missing[0].value["response_status"] == 204
+
+
+def test_http_only_hsts_is_not_applicable_and_error_response_is_indeterminate():
+    http_response = HttpInspectionResult(
+        url="http://example.test/",
+        final_url="http://example.test/",
+        status_code=200,
+        headers={},
+    )
+    http_scan = ScanResult()
+    attach_http_evidence(http_scan, http_response)
+    hsts = next(
+        item
+        for item in http_scan.observations
+        if item.kind == "web.security_header"
+        and item.value["header_name"] == "Strict-Transport-Security"
+    )
+    assert hsts.value["state"] == "not_applicable"
+    assert analyze_security_headers("http://example.test/", {}) == []
+
+    error_response = HttpInspectionResult(
+        url="https://example.test/missing",
+        final_url="https://example.test/missing",
+        status_code=404,
+        headers={},
+        findings=analyze_security_headers(
+            "https://example.test/missing", {}, response_status=404
+        ),
+    )
+    error_scan = ScanResult()
+    attach_http_evidence(error_scan, error_response)
+    csp = next(
+        item
+        for item in error_scan.observations
+        if item.kind == "web.security_header"
+        and item.value["header_name"] == "Content-Security-Policy"
+    )
+    assert error_response.findings == []
+    assert csp.value["state"] == "indeterminate_error_response"
+    assert csp.value["observed_state"] == "absent"
 
 
 def test_weak_headers_are_potential_low_severity_findings():

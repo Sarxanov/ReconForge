@@ -135,7 +135,7 @@ def test_error_classification_and_durations_match_markdown_json_and_rich(capsys)
     assert "Operational errors: **3**." in markdown
     assert "| Operational errors | 3 |" in markdown
     assert "not_applicable" in markdown
-    assert "unavailable" in markdown
+    assert "UNAVAILABLE" in markdown
     assert "No operational error" not in markdown
     assert markdown.count("one endpoint timed out") == 1
     assert "1.23s" in markdown
@@ -198,3 +198,38 @@ def test_no_actionable_recommendations_are_explicit():
     )
     report = generate_report(scan)
     assert "No actionable, evidence-supported recommendations were identified." in report
+
+
+def test_unavailable_historical_comparison_is_not_rendered_as_zero_counts(capsys):
+    from reconforge.cli import _display_assessment
+
+    scan = ScanResult(
+        module_results=[ModuleResult("scan", "completed")],
+        metadata={
+            "network_comparison": {
+                "available": False,
+                "reason": "No prior completed network assessment with the same normalized scope.",
+            }
+        },
+    )
+    markdown = generate_report(scan)
+    encoded = json.loads(generate_json_report(scan))
+    html = generate_html_report(scan)
+    _display_assessment(scan, "192.0.2.10", no_color=True)
+    rich = capsys.readouterr().out
+
+    for output in (markdown, html, rich):
+        assert "comparison unavailable" in output.lower()
+        assert "New hosts observed: 0" not in output
+    assert encoded["metadata"]["network_comparison"]["available"] is False
+
+
+def test_report_status_sentence_does_not_duplicate_final_punctuation():
+    scan = ScanResult(
+        module_results=[
+            ModuleResult("web", "partial", error="HTTP inspection was not performed.")
+        ]
+    )
+    report = generate_report(scan)
+    assert "HTTP inspection was not performed.." not in report
+    assert "HTTP inspection was not performed." in report

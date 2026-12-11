@@ -4,8 +4,14 @@ from __future__ import annotations
 
 from html import escape
 
-from ..core.outcomes import format_duration_ms, module_error_text, operational_errors
+from ..core.outcomes import (
+    format_duration_ms,
+    module_error_text,
+    module_status_description,
+    operational_errors,
+)
 from ..core.models import ScanResult
+from ..core.observation_details import format_observation_details
 
 
 def generate_html_report(scan: ScanResult) -> str:
@@ -110,7 +116,8 @@ def generate_html_report(scan: ScanResult) -> str:
     )
     module_cards = "".join(
         "<article class=\"card\"><h3>" + escape(item.module)
-        + "</h3><p>Status: " + escape(item.status) + "</p>"
+        + "</h3><p>Status: " + escape(item.status) + " — "
+        + escape(module_status_description(item.status)) + "</p>"
         + "<p>Module duration: " + escape(format_duration_ms(item.summary.get("duration_ms")))
         + " · Observations: " + escape(str(item.summary.get("observation_count", "not recorded")))
         + "</p>"
@@ -126,28 +133,63 @@ def generate_html_report(scan: ScanResult) -> str:
     )
     state_limitations = "".join(
         "<li>" + escape(item.module) + ": "
-        + escape(
-            "checks were skipped"
-            if item.status == "skipped"
-            else "implementation unavailable in this release"
-            if item.status == "unavailable"
-            else "did not complete all requested checks"
+        + escape(module_status_description(item.status))
+        + (
+            " This is not an execution failure."
+            if item.status == "not_applicable"
+            else ""
         )
         + "</li>"
         for item in scan.module_results
-        if item.status in {"partial", "failed", "skipped", "unavailable"}
+        if item.status in {
+            "partial",
+            "failed",
+            "skipped",
+            "unavailable",
+            "not_applicable",
+        }
     )
     comparison = scan.metadata.get("network_comparison")
     comparison_card = ""
     if isinstance(comparison, dict):
+        if comparison.get("available") is False:
+            comparison_summary = (
+                "<p>Comparison unavailable: "
+                + escape(str(comparison.get("reason") or "no comparable assessment"))
+                + "</p>"
+            )
+        else:
+            comparison_summary = (
+                "<ul><li>First observed assets: "
+                + str(len(comparison.get("first_observed_assets", [])))
+                + "</li><li>Previously observed assets: "
+                + str(len(comparison.get("previously_observed_assets", [])))
+                + "</li><li>Re-observed after an interval: "
+                + str(len(comparison.get("reobserved_assets", [])))
+                + "</li><li>Newly observed assets: "
+                + str(len(comparison.get("newly_observed_assets", comparison.get("new_assets", []))))
+                + "</li><li>Assets no longer observed: "
+                + str(len(comparison.get("no_longer_observed_assets", [])))
+                + "</li><li>New services: "
+                + str(len(comparison.get("new_open_services", [])))
+                + "</li><li>Services no longer observed: "
+                + str(len(comparison.get("no_longer_observed_open_services", [])))
+                + "</li></ul><p>"
+                + escape(str(comparison.get("asset_absence_note", "")))
+                + "</p><p>"
+                + escape(str(comparison.get("service_absence_note", "")))
+                + "</p>"
+            )
         comparison_card = (
-            "<article class=\"card\"><h3>Historical network comparison</h3><pre>"
-            + escape(str(comparison))
-            + "</pre><p>"
-            + escape(str(comparison.get("asset_absence_note", "")))
-            + "</p><p>"
-            + escape(str(comparison.get("service_absence_note", "")))
-            + "</p></article>"
+            '<article class="card"><h3>Historical network comparison</h3>'
+            + comparison_summary
+            + "</article>"
+        )
+    elif any(item.module == "scan" for item in scan.module_results):
+        comparison_card = (
+            '<article class="card"><h3>Historical network comparison</h3>'
+            "<p>Comparison unavailable: no comparable prior network assessment was recorded.</p>"
+            "</article>"
         )
     evidence_by_id = {item.id: item for item in scan.evidence}
     evidence_cards = "".join(
@@ -198,7 +240,8 @@ table{{border-collapse:collapse;width:100%;margin-top:.75rem}}th,td{{border-bott
 
 def _render_web_item(item: dict) -> str:
     cookies = "".join(
-        "<li>Cookie attributes only; name and value omitted: Secure="
+        "<li>Cookie name: " + escape(str(cookie.get("name") or "not recorded"))
+        + "; cookie value omitted; Secure="
         + escape(str(cookie.get("secure")))
         + ", HttpOnly=" + escape(str(cookie.get("httponly")))
         + ", SameSite=" + escape(str(cookie.get("samesite") or "not set"))
@@ -242,19 +285,18 @@ def _render_web_item(item: dict) -> str:
 
 
 def _render_observation(observation, evidence_by_id: dict[str, object]) -> str:
-    value = str(observation.value)
-    if len(value) > 500:
-        value = value[:497] + "..."
     evidence_details = "; ".join(
         f"{item} ({evidence_by_id[item].source}, {evidence_by_id[item].collected_at})"
         for item in observation.evidence_ids
         if item in evidence_by_id
-    ) or observation.source
+    ) or "none recorded"
     return (
         "<article class=\"card\"><h3>" + escape(observation.kind)
         + "</h3><p>Asset: " + escape(observation.asset_id)
+        + " · Source: " + escape(observation.source)
         + " · Evidence: " + escape(evidence_details)
         + " · Confidence: " + escape(observation.confidence)
         + " · Observed: " + escape(observation.observed_at)
-        + "</p><pre>" + escape(value) + "</pre></article>"
+        + "</p><p>" + escape(format_observation_details(observation))
+        + "</p></article>"
     )

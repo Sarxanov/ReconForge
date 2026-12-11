@@ -46,6 +46,16 @@ def test_success_headers_are_redacted_and_host_uses_pinned_address():
     assert request.call_args.args[1] == "192.0.2.10"
 
 
+def test_error_response_headers_are_not_reported_as_application_configuration():
+    result, _ = _inspect_with_response(
+        status=404,
+        headers={"Server": "proxy", "X-Content-Type-Options": "off"},
+    )
+    assert result.status_code == 404
+    assert result.missing_security_headers == []
+    assert result.findings == []
+
+
 def test_cookie_metadata_keeps_security_attributes_but_not_values():
     cookies = _cookie_metadata(
         [
@@ -58,8 +68,26 @@ def test_cookie_metadata_keeps_security_attributes_but_not_values():
     )
 
     assert cookies == [
-        {"secure": True, "httponly": True, "samesite": "none"},
-        {"secure": False, "httponly": False, "samesite": "lax"},
+        {
+            "name": "session",
+            "secure": True,
+            "httponly": True,
+            "samesite": "none",
+            "path": "/",
+            "domain": None,
+            "max_age": None,
+            "expires": None,
+        },
+        {
+            "name": "preference",
+            "secure": False,
+            "httponly": False,
+            "samesite": "lax",
+            "path": None,
+            "domain": None,
+            "max_age": None,
+            "expires": None,
+        },
     ]
     assert "secret-token" not in repr(cookies)
 
