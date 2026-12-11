@@ -253,7 +253,11 @@ def generate_report(
             lines.append(
                 f"No endpoint result is available: module status "
                 f"**{_cell(web_module.status)}**"
-                + (f" — {_reason(web_module.error)}" if web_module.error else "")
+                + (
+                    f" — {_reason(module_error_text(web_module, errors))}"
+                    if module_error_text(web_module, errors)
+                    else ""
+                )
                 + "."
             )
         else:
@@ -289,7 +293,11 @@ def generate_report(
         if dns_module:
             lines.append(
                 f"No forward DNS record data: module status **{_cell(dns_module.status)}**"
-                + (f" — {_reason(dns_module.error)}" if dns_module.error else "")
+                + (
+                    f" — {_reason(module_error_text(dns_module, errors))}"
+                    if module_error_text(dns_module, errors)
+                    else ""
+                )
                 + "."
             )
         else:
@@ -316,7 +324,11 @@ def generate_report(
             lines.append(
                 f"No TLS endpoint result is available: module status "
                 f"**{_cell(tls_module.status)}**"
-                + (f" — {_reason(tls_module.error)}" if tls_module.error else "")
+                + (
+                    f" — {_reason(module_error_text(tls_module, errors))}"
+                    if module_error_text(tls_module, errors)
+                    else ""
+                )
                 + "."
             )
         else:
@@ -407,10 +419,23 @@ def generate_report(
                 f"**{module.module}**: {module_status_description(module.status)} "
                 "This is not an execution failure."
             )
+        elif module.status in {"awaiting_approval", "denied"}:
+            limitations.append(
+                f"**{module.module}**: {module_status_description(module.status)}"
+            )
     if limitations:
         lines.extend(f"- {_cell(item)}" for item in dict.fromkeys(limitations))
     else:
         lines.append("No additional coverage limitations were recorded.")
+    for dependency in scan.metadata.get("denied_dependencies", []):
+        if not isinstance(dependency, dict):
+            continue
+        requesting = _cell(dependency.get("requesting_module") or "module")
+        required = _cell(dependency.get("required_module") or "dependency")
+        reason = _cell(dependency.get("reason") or "No reason recorded")
+        lines.append(
+            f"- Dependency {required} requested by {requesting} was explicitly denied: {reason}"
+        )
     lines.extend(["", "## 14. Evidence and Provenance", ""])
     evidence_by_id = {item.id: item for item in scan.evidence}
     if scan.observations:

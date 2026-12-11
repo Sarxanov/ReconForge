@@ -30,6 +30,7 @@ from .registry import ModuleRegistry, built_in_registry
 from .scope import ResolvedTarget, ScopeManager, normalize_target
 from .dependencies import DependencyResolver
 from .correlation import CorrelationEngine
+from .outcomes import assessment_status
 from ..http_inspector import HttpInspectionResult
 from ..integrations.nmap import NmapError, NmapUnavailableError
 from ..modules.analysis.comparison import compare_scans
@@ -431,16 +432,11 @@ class AssessmentOrchestrator:
         selected_results = [
             item for item in assessment.module_results if item.module in selected
         ]
-        selected_statuses = {item.status for item in selected_results}
-        if selected_statuses <= {"completed", "not_applicable"}:
-            assessment.status = "completed"
-        elif "failed" in selected_statuses and selected_statuses <= {
-            "failed",
-            "not_applicable",
-        }:
-            assessment.status = "failed"
-        else:
-            assessment.status = "partial"
+        assessment.status = assessment_status(
+            selected_results,
+            selected,
+            denied_dependencies=assessment.metadata["denied_dependencies"],
+        )
 
         scan_result = next(
             (item for item in assessment.module_results if item.module == "scan"), None
