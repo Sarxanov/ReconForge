@@ -1,10 +1,13 @@
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from reconforge.cli import main
-from reconforge.core.models import ScanResult
+from reconforge.core.models import Evidence, Host, Observation, Port, ScanResult
 from reconforge.http_inspector import HttpInspectionResult
 from reconforge.modules.web.tls import TLSInspectionResult
 
@@ -14,7 +17,7 @@ def test_version_and_python_module_help(capsys):
         main(["--version"])
     except SystemExit as exc:
         assert exc.code == 0
-    assert "3.0.0" in capsys.readouterr().out
+    assert "3.0.1" in capsys.readouterr().out
     assert main([]) == 0
     assert "reconforge" in capsys.readouterr().out
 
@@ -71,7 +74,7 @@ def test_analyze_returns_nonzero_and_saves_partial_on_http_error(tmp_path):
         exit_code = main(
             [
                 "--config", str(config), "analyze", "--input",
-                "tests/fixtures/sample_scan.xml", "--http", "--yes",
+                "tests/fixtures/sample_scan.xml", "--http",
                 "--url", "https://example.test/",
             ]
         )
@@ -107,7 +110,7 @@ def test_web_returns_nonzero_for_tls_operational_error(tmp_path, capsys):
         exit_code = main(
             [
                 "--config", str(config), "web", "--url",
-                "https://example.test/", "--tls", "--yes",
+                "https://example.test/", "--tls",
             ]
         )
     assert exit_code == 1
@@ -119,7 +122,7 @@ def test_keyboard_interrupt_has_consistent_exit_code(monkeypatch, capsys):
         "reconforge.cli._run_assessment",
         lambda _args: (_ for _ in ()).throw(KeyboardInterrupt),
     )
-    assert main(["-dns", "example.test", "--yes"]) == 130
+    assert main(["-dns", "example.test"]) == 130
     assert "interrupted" in capsys.readouterr().err
 
 
@@ -142,7 +145,6 @@ def test_cli_orchestrator_nmap_flow_needs_no_target_config(tmp_path, capsys):
             [
                 "-scan",
                 "127.0.0.1",
-                "--yes",
                 "--database",
                 str(tmp_path / "history.sqlite3"),
                 "--output-dir",
@@ -155,8 +157,100 @@ def test_cli_orchestrator_nmap_flow_needs_no_target_config(tmp_path, capsys):
     assert run.call_count == 2
     assert run.call_args.args[0][-1] == "127.0.0.1"
     assert len(list((tmp_path / "reports").glob("reconforge-*.md"))) == 1
-    assert len(list((tmp_path / "reports").glob("reconforge-*.html"))) == 1
+    assert len(list((tmp_path / "reports").glob("reconforge-*.html"))) == 0
     assert len(list((tmp_path / "reports").glob("reconforge-*.json"))) == 1
+
+
+def test_local_end_to_end_scan_web_persistence_and_reports(tmp_path, monkeypatch):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"controlled local fixture"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def fake_scan(_self, targets, _scope, **_kwargs):
+        port = server.server_port
+        evidence = Evidence("local-service-evidence", "nmap-xml", f"tcp/{port}: http")
+        observation = Observation(
+            "local-service-observation",
+            "127.0.0.1",
+            "network.port",
+            {
+                "number": port,
+                "protocol": "tcp",
+                "state": "open",
+                "service": "http",
+            },
+            "nmap-xml",
+            evidence_ids=[evidence.id],
+        )
+        return ScanResult(
+            hosts=[
+                Host(
+                    "127.0.0.1",
+                    state="up",
+                    ports=[Port(port, "tcp", "open", "http")],
+                )
+            ],
+            targets=[item.requested for item in targets],
+            observations=[observation],
+            evidence=[evidence],
+        )
+
+    monkeypatch.setattr(
+        "reconforge.integrations.nmap.NmapIntegration.scan", fake_scan
+    )
+    database_path = tmp_path / "history.sqlite3"
+    output_directory = tmp_path / "reports"
+    try:
+        exit_code = main(
+            [
+                "-scan",
+                "-web",
+                "127.0.0.1",
+                "--database",
+                str(database_path),
+                "--output-dir",
+                str(output_directory),
+                "--no-color",
+            ]
+        )
+    finally:
+        server.shutdown()
+        thread.join(timeout=3)
+        server.server_close()
+
+    assert exit_code == 0
+    from reconforge.storage.database import Database
+
+    database = Database(database_path)
+    saved = database.get_scan(database.list_scans()[0]["scan_id"])
+    assert {item.module: item.status for item in saved.module_results}["web"] == "completed"
+    assert saved.observations
+    assert all(item.evidence_ids for item in saved.observations)
+    assert len(saved.report_metadata) == 2
+    markdown = next(
+        tmp_path.joinpath(item.path).read_text(encoding="utf-8")
+        for item in saved.report_metadata
+        if item.format == "markdown"
+    )
+    json_report = next(
+        tmp_path.joinpath(item.path).read_text(encoding="utf-8")
+        for item in saved.report_metadata
+        if item.format == "json"
+    )
+    assert f"http://127.0.0.1:{server.server_port}/" in markdown
+    assert json.loads(json_report)["scan_id"] == saved.scan_id
 
 
 def test_cli_parser_accepts_all_flags_and_combined_positional_target():
@@ -182,6 +276,36 @@ def test_full_assessment_takes_precedence_over_individual_flags():
     assert _select_modules(parsed) == list(MODULES)
 
 
+def test_confirmation_option_is_removed_and_assessment_does_not_prompt(
+    tmp_path, monkeypatch, capsys
+):
+    from reconforge.cli import build_parser
+
+    parser = build_parser()
+    assert "--yes" not in parser.format_help()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["-dns", "example.test", "--yes"])
+    monkeypatch.setattr(
+        "builtins.input",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("unexpected prompt")),
+    )
+    assert main(
+        [
+            "-osint",
+            "example.test",
+            "--no-color",
+            "--database",
+            str(tmp_path / "history.sqlite3"),
+            "--output-dir",
+            str(tmp_path / "reports"),
+        ]
+    ) == 1
+    output = capsys.readouterr().out
+    assert "unavailable" in output
+    assert "Proceed?" not in output
+    assert "\x1b[" not in output
+
+
 def test_combined_cli_flags_are_forwarded_to_orchestrator(
     tmp_path, monkeypatch, capsys
 ):
@@ -196,7 +320,7 @@ def test_combined_cli_flags_are_forwarded_to_orchestrator(
         def run(self, target, modules, **kwargs):
             calls["target"] = target
             calls["modules"] = modules
-            calls["confirmed"] = kwargs["confirmed"]
+            calls["scope"] = kwargs["scope"]
             return ScanResult(
                 targets=[target],
                 status="completed",
@@ -217,16 +341,13 @@ def test_combined_cli_flags_are_forwarded_to_orchestrator(
             "-dns",
             "-web",
             "lab.example.test",
-            "--yes",
             "--database",
             str(tmp_path / "history.sqlite3"),
         ]
     ) == 0
-    assert calls == {
-        "target": "lab.example.test",
-        "modules": ["web", "dns"],
-        "confirmed": True,
-    }
+    assert calls["target"] == "lab.example.test"
+    assert calls["modules"] == ["web", "dns"]
+    assert calls["scope"].validate_target("lab.example.test", resolve=False)
     assert "Assessment" in capsys.readouterr().out
 
 
@@ -256,7 +377,6 @@ def test_web_url_targets_are_supported_without_printing_query_values(
         [
             "-web",
             target,
-            "--yes",
             "--database",
             str(tmp_path / "history.sqlite3"),
         ]
@@ -270,7 +390,6 @@ def test_web_url_targets_are_supported_without_printing_query_values(
             [
                 "-scan",
                 target,
-                "--yes",
                 "--database",
                 str(tmp_path / "history.sqlite3"),
             ]
@@ -288,7 +407,6 @@ def test_cli_requires_target_and_rejects_malformed_target(tmp_path, capsys):
             [
                 "-dns",
                 "not a valid target ???",
-                "--yes",
                 "--database",
                 str(tmp_path / "history.sqlite3"),
             ]
@@ -301,7 +419,6 @@ def test_cli_requires_target_and_rejects_malformed_target(tmp_path, capsys):
             [
                 "-scan",
                 "192.0.2.0/24",
-                "--yes",
                 "--database",
                 str(tmp_path / "history.sqlite3"),
             ]
@@ -336,7 +453,7 @@ def test_new_cli_uses_only_general_optional_configuration(tmp_path, capsys):
         "[scope]\ntargets = invalid legacy target ???\n"
     )
     args = build_parser().parse_args(
-        ["-osint", "example.test", "--yes", "--config", str(preferences)]
+        ["-osint", "example.test", "--config", str(preferences)]
     )
     assert _assessment_paths(args) == (
         str(tmp_path / "configured-reports"),
@@ -346,12 +463,12 @@ def test_new_cli_uses_only_general_optional_configuration(tmp_path, capsys):
         [
             "-osint",
             "example.test",
-            "--yes",
             "--config",
             str(preferences),
         ]
     ) == 1
     output = capsys.readouterr().out
-    assert "osint: unavailable" in output
+    assert "osint" in output
+    assert "unavailable" in output.lower()
     assert (tmp_path / "configured-reports").is_dir()
     assert (tmp_path / "configured-history.sqlite3").is_file()

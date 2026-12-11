@@ -158,6 +158,7 @@ class ModuleResult:
             "partial",
             "failed",
             "skipped",
+            "not_applicable",
             "unavailable",
         }:
             raise ValueError(f"Unsupported module result status: {self.status}")

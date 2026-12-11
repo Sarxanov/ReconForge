@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -25,18 +25,18 @@ from .models import (
     Severity,
 )
 from .registry import ModuleRegistry, built_in_registry
-from .scope import ResolvedTarget, ScopeManager
+from .scope import ResolvedTarget, ScopeManager, normalize_target
 from ..http_inspector import HttpInspectionResult
 from ..integrations.nmap import NmapError, NmapUnavailableError
 from ..modules.analysis.comparison import compare_scans
 from ..modules.web.dns import DNSInspectionResult, DNSRecord
 from ..modules.web.tls import TLSInspectionResult
 from ..reporter import generate_report, write_report
-from ..reporting.html import generate_html_report
 from ..reporting.json_report import generate_json_report
 from ..storage.database import Database
 
 
+MAX_ENDPOINTS_PER_MODULE = 20
 MODULES = ("scan", "web", "dns", "tls", "osint", "vuln", "map")
 MODULE_ENTRY_NAMES = {
     "scan": "network.scan",
@@ -44,6 +44,43 @@ MODULE_ENTRY_NAMES = {
     "dns": "web.dns",
     "tls": "web.tls",
 }
+
+
+@dataclass
+class EndpointOutcome:
+    endpoint: str
+    payload: object | None = None
+    error: str = ""
+
+
+@dataclass
+class EndpointBatch:
+    module: str
+    outcomes: list[EndpointOutcome]
+
+    @property
+    def error(self) -> str:
+        return "; ".join(
+            f"{item.endpoint}: {item.error or _payload_error(item.payload)}"
+            for item in self.outcomes
+            if item.error or _payload_error(item.payload)
+        )
+
+    @property
+    def status(self) -> str:
+        successful = sum(
+            item.payload is not None and not _payload_error(item.payload)
+            for item in self.outcomes
+        )
+        failed = sum(
+            bool(item.error) or bool(_payload_error(item.payload))
+            for item in self.outcomes
+        )
+        if successful and failed:
+            return "partial"
+        if failed:
+            return "failed"
+        return "completed"
 
 
 class AssessmentOrchestrator:
@@ -78,18 +115,15 @@ class AssessmentOrchestrator:
         selected = tuple(dict.fromkeys(selected_modules))
         if not selected or any(name not in MODULES for name in selected):
             raise ValueError("At least one known assessment module must be selected")
-        if not confirmed:
-            raise ScopeError("Explicit confirmation is required for active assessment")
+        selected = tuple(sorted(selected, key=MODULES.index))
         scope = scope or ScopeManager([target])
-        is_url = "://" in target
-        if is_url:
+        identity = normalize_target(target)
+        if identity.is_url:
             if any(name in selected for name in ("scan", "dns")):
                 raise ScopeError("URL targets can only be used with web and TLS modules")
-            canonical_target = scope.validate_url(target)
+            canonical_target = scope.validate_url(identity.canonical)
         else:
-            if "/" in target:
-                raise ScopeError("Target must be one IPv4/IPv6 address or hostname, not a CIDR")
-            canonical_target = scope.validate_target(target, resolve=False)
+            canonical_target = scope.validate_target(identity.canonical, resolve=False)
         assessment_target = _safe_target(canonical_target)
         started = _now()
         assessment = ScanResult(
@@ -137,21 +171,58 @@ class AssessmentOrchestrator:
                 )
                 continue
 
+            if module == "dns" and identity.is_ip:
+                assessment.module_results.append(
+                    ModuleResult(
+                        module=module,
+                        status="not_applicable",
+                        started_at=module_started,
+                        ended_at=_now(),
+                        error="Forward DNS record queries require a hostname; reverse DNS is not performed.",
+                    )
+                )
+                continue
+
+            endpoints: list[str] | None = None
+            if module in {"web", "tls"}:
+                endpoints, reason, endpoint_status = self._select_endpoints(
+                    module,
+                    identity.original.strip() if identity.is_url else canonical_target,
+                    identity.is_url,
+                    selected,
+                    assessment,
+                )
+                if not endpoints:
+                    assessment.module_results.append(
+                        ModuleResult(
+                            module=module,
+                            status=endpoint_status,
+                            started_at=module_started,
+                            ended_at=_now(),
+                            error=reason,
+                        )
+                    )
+                    continue
             try:
-                payload = self._run_module(module, entry.module, canonical_target, scope)
+                payload = self._run_module(
+                    module, entry.module, canonical_target, scope, endpoints
+                )
                 normalized = self._normalize_payload(
                     module, payload, assessment_target, assessment.scan_id
                 )
                 _merge_results(assessment, normalized)
                 error = _payload_error(payload)
                 payload_status = getattr(payload, "status", "")
-                module_status = (
-                    "failed"
-                    if payload_status == "failed"
-                    else "partial"
-                    if error or payload_status == "partial"
-                    else "completed"
-                )
+                if payload_status in {
+                    "failed",
+                    "partial",
+                    "skipped",
+                    "not_applicable",
+                    "unavailable",
+                }:
+                    module_status = payload_status
+                else:
+                    module_status = "partial" if error else "completed"
                 summary = _payload_summary(module, payload)
                 summary["observation_count"] = len(normalized.observations)
                 summary["duration_ms"] = _elapsed_ms(module_started, _now())
@@ -258,10 +329,16 @@ class AssessmentOrchestrator:
                     for observation in assessment.observations
                 ),
             )
-        statuses = {result.status for result in assessment.module_results}
-        if statuses <= {"completed"}:
+        selected_results = [
+            item for item in assessment.module_results if item.module in selected
+        ]
+        selected_statuses = {item.status for item in selected_results}
+        if selected_statuses <= {"completed", "not_applicable"}:
             assessment.status = "completed"
-        elif statuses == {"failed"}:
+        elif "failed" in selected_statuses and selected_statuses <= {
+            "failed",
+            "not_applicable",
+        }:
             assessment.status = "failed"
         else:
             assessment.status = "partial"
@@ -271,18 +348,89 @@ class AssessmentOrchestrator:
         )
         if scan_result and scan_result.status in {"completed", "partial"}:
             self._add_network_history(assessment)
+        assessment.end_time = _now()
+        assessment.metadata["duration_ms"] = _elapsed_ms(
+            assessment.start_time, assessment.end_time
+        )
+        self._stamp_assets(assessment)
         report_status = self._generate_reports(assessment)
         assessment.module_results.append(report_status)
         if report_status.status != "completed" and assessment.status == "completed":
             assessment.status = "partial"
         assessment.end_time = _now()
+        assessment.metadata["duration_ms"] = _elapsed_ms(
+            assessment.start_time, assessment.end_time
+        )
+        report_status.ended_at = assessment.end_time
+        report_status.summary["duration_ms"] = _elapsed_ms(
+            report_status.started_at, report_status.ended_at
+        )
+        refresh_errors = self._refresh_reports(assessment)
+        if refresh_errors:
+            report_status.error = "; ".join(
+                filter(None, [report_status.error, *refresh_errors])
+            )
+            report_status.status = (
+                "partial" if assessment.report_metadata else "failed"
+            )
+            if assessment.status == "completed":
+                assessment.status = "partial"
+        assessment.end_time = _now()
+        assessment.metadata["duration_ms"] = _elapsed_ms(
+            assessment.start_time, assessment.end_time
+        )
+        report_status.ended_at = assessment.end_time
+        report_status.summary["duration_ms"] = _elapsed_ms(
+            report_status.started_at, report_status.ended_at
+        )
+        final_refresh_errors = self._refresh_reports(assessment)
+        if final_refresh_errors:
+            report_status.error = "; ".join(
+                filter(None, [report_status.error, *final_refresh_errors])
+            )
+            report_status.status = (
+                "partial" if assessment.report_metadata else "failed"
+            )
+            if assessment.status == "completed":
+                assessment.status = "partial"
         self.database.save_scan(
             assessment,
             report_paths=[item.path for item in assessment.report_metadata],
         )
         return assessment
 
-    def _run_module(self, name, module, target, scope):
+    def _select_endpoints(
+        self, name, target, is_url, selected, assessment
+    ) -> tuple[list[str], str, str]:
+        if is_url:
+            if name == "tls" and not target.lower().startswith("https://"):
+                return [], "TLS requires an explicitly supplied HTTPS URL.", "not_applicable"
+            return [target], "", ""
+        if "scan" in selected:
+            scan_result = next(
+                (item for item in assessment.module_results if item.module == "scan"),
+                None,
+            )
+            if scan_result is None or scan_result.status not in {"completed", "partial"}:
+                return (
+                    [],
+                    "Network discovery did not complete; validated endpoint evidence is unavailable.",
+                    "skipped",
+                )
+            endpoints = _discovered_endpoints(target, name, assessment)
+            if not endpoints:
+                return (
+                    [],
+                    f"No open, identified {name.upper()} services were observed in validated network evidence.",
+                    "not_applicable",
+                )
+            return endpoints, "", ""
+        host = f"[{target}]" if ":" in target and not target.startswith("[") else target
+        if name == "tls":
+            return [f"https://{host}/"], "", ""
+        return [f"http://{host}/", f"https://{host}/"], "", ""
+
+    def _run_module(self, name, module, target, scope, endpoints=None):
         if name == "scan":
             resolved = scope.resolve_target(target)
             scope.validate_resolved(resolved)
@@ -292,30 +440,96 @@ class AssessmentOrchestrator:
                 confirmed=True,
                 timeout=max(1.0, min(self.timeout, 3600.0)),
             )
-        if name == "web":
-            return module.run(
-                _web_url(target),
-                scope,
-                confirmed=True,
-                timeout=max(1.0, min(self.timeout, 60.0)),
-            )
         if name == "dns":
+            if _is_ip(target):
+                raise ScopeError("DNS record queries are not applicable to IP targets")
             return module.run(
                 target,
                 scope,
                 confirmed=True,
                 timeout=max(1.0, min(self.timeout, 60.0)),
             )
-        if name == "tls":
-            return module.run(
-                _web_url(target),
-                scope,
-                confirmed=True,
-                timeout=max(1.0, min(self.timeout, 30.0)),
+        if name in {"web", "tls"}:
+            outcomes = []
+            requested_endpoints = list(endpoints or ())
+            for endpoint in requested_endpoints[:MAX_ENDPOINTS_PER_MODULE]:
+                try:
+                    scope.validate_url(endpoint)
+                    result = module.run(
+                        endpoint,
+                        scope,
+                        confirmed=True,
+                        timeout=max(1.0, min(self.timeout, 60.0 if name == "web" else 30.0)),
+                    )
+                    outcomes.append(EndpointOutcome(endpoint, payload=result))
+                except Exception as exc:
+                    outcomes.append(
+                        EndpointOutcome(
+                            endpoint,
+                            error=str(exc) or exc.__class__.__name__,
+                        )
+                    )
+            outcomes.extend(
+                EndpointOutcome(
+                    endpoint,
+                    error=f"Endpoint limit reached ({MAX_ENDPOINTS_PER_MODULE}); not inspected.",
+                )
+                for endpoint in requested_endpoints[MAX_ENDPOINTS_PER_MODULE:]
             )
+            return EndpointBatch(name, outcomes)
         raise ValueError(f"Unknown module: {name}")
 
     def _normalize_payload(self, name, payload, target, assessment_id):
+        if isinstance(payload, EndpointBatch):
+            result = ScanResult(scan_type=name, targets=[target])
+            endpoint_results = []
+            http_results = []
+            tls_results = []
+            errors = []
+            for outcome in payload.outcomes:
+                endpoint_results.append(
+                    {
+                        "endpoint": _safe_target(outcome.endpoint),
+                        "status": "failed"
+                        if outcome.error or _payload_error(outcome.payload)
+                        else "completed",
+                        "error": outcome.error or _payload_error(outcome.payload),
+                    }
+                )
+                if outcome.error:
+                    errors.append(
+                        {
+                            "component": name,
+                            "target": _safe_target(outcome.endpoint),
+                            "error": outcome.error,
+                        }
+                    )
+                elif _payload_error(outcome.payload):
+                    errors.append(
+                        {
+                            "component": name,
+                            "target": _safe_target(outcome.endpoint),
+                            "error": _payload_error(outcome.payload),
+                        }
+                    )
+                if outcome.error:
+                    continue
+                normalized = self._normalize_payload(
+                    name, outcome.payload, target, assessment_id
+                )
+                _merge_results(result, normalized)
+                if name == "web":
+                    http_results.append(normalized.metadata.get("http", {}))
+                else:
+                    tls_results.append(normalized.metadata.get("tls", {}))
+            result.metadata[f"{name}_endpoint_results"] = endpoint_results
+            if errors:
+                result.metadata["operational_errors"] = errors
+            if name == "web":
+                result.metadata["http_inspections"] = http_results
+            else:
+                result.metadata["tls_inspections"] = tls_results
+            return result
         if isinstance(payload, ScanResult):
             if name == "scan":
                 for host in payload.hosts:
@@ -352,7 +566,11 @@ class AssessmentOrchestrator:
                 "error": payload.error,
             }
             hostname = urlsplit(payload.url).hostname or target
-            asset_id = f"web:{hostname}"
+            parsed_url = urlsplit(payload.url)
+            endpoint_port = parsed_url.port or (
+                443 if parsed_url.scheme.lower() == "https" else 80
+            )
+            asset_id = f"web:{hostname}:{endpoint_port}"
             result.assets.append(
                 Asset(
                     id=asset_id,
@@ -608,8 +826,7 @@ class AssessmentOrchestrator:
         failures = []
         reports = (
             ("markdown", "md", lambda: generate_report(assessment)),
-            ("html", "html", lambda: generate_html_report(assessment)),
-            ("json", "json", lambda: assessment.to_json(indent=2) + "\n"),
+            ("json", "json", lambda: generate_json_report(assessment)),
         )
         for report_format, extension, renderer in reports:
             try:
@@ -634,9 +851,57 @@ class AssessmentOrchestrator:
             summary={
                 "generated": paths,
                 "duration_ms": _elapsed_ms(started, _now()),
-                "observation_count": len(assessment.observations),
+                "observation_count": 0,
             },
         )
+
+    def _refresh_reports(self, assessment: ScanResult) -> list[str]:
+        renderers = {
+            "markdown": lambda: generate_report(assessment),
+            "json": lambda: generate_json_report(assessment),
+        }
+        errors = []
+        for report in assessment.report_metadata:
+            try:
+                renderer = renderers[report.format]
+                write_report(
+                    renderer(),
+                    self.output_directory,
+                    Path(report.path).name,
+                    overwrite=True,
+                )
+            except (OSError, ValueError, KeyError) as exc:
+                message = f"{report.format}: final report update failed: {exc}"
+                logging.error(message)
+                errors.append(message)
+        return errors
+
+    def _stamp_assets(self, assessment: ScanResult) -> None:
+        previous_by_id = {}
+        for item in self.database.list_scans():
+            if item["scan_id"] == assessment.scan_id:
+                continue
+            previous = self.database.get_scan(item["scan_id"])
+            if not set(previous.targets).intersection(assessment.targets):
+                continue
+            previous_by_id.update(
+                {
+                    asset.id: asset.first_seen
+                    for asset in previous.assets
+                    if asset.first_seen
+                }
+            )
+            if previous_by_id:
+                break
+        assets_by_id = {asset.id: asset for asset in assessment.assets}
+        assessment.assets[:] = list(assets_by_id.values())
+        for asset in assessment.assets:
+            asset.first_seen = (
+                asset.first_seen
+                or previous_by_id.get(asset.id)
+                or assessment.start_time
+            )
+            asset.last_seen = assessment.end_time
 
 
 def _merge_results(target: ScanResult, source: ScanResult) -> None:
@@ -670,6 +935,8 @@ def _merge_results(target: ScanResult, source: ScanResult) -> None:
 
 
 def _payload_error(payload) -> str:
+    if isinstance(payload, EndpointBatch):
+        return payload.error
     error = getattr(payload, "error", "") or ""
     if isinstance(payload, HttpInspectionResult):
         public_errors = [
@@ -694,10 +961,24 @@ def _payload_error(payload) -> str:
 
 
 def _payload_summary(module, payload):
+    if isinstance(payload, EndpointBatch):
+        return {
+            "endpoints": len(payload.outcomes),
+            "successful_endpoints": sum(
+                item.payload is not None
+                and not item.error
+                and not _payload_error(item.payload)
+                for item in payload.outcomes
+            ),
+            "failed_endpoints": sum(
+                bool(item.error) or bool(_payload_error(item.payload))
+                for item in payload.outcomes
+            ),
+        }
     if isinstance(payload, ScanResult):
         return {
             "hosts": len(payload.hosts),
-            "assets": len(payload.assets),
+            "assets": len({item.id for item in payload.assets}),
             "findings": len(payload.findings),
             "observations": len(payload.observations),
         }
@@ -720,23 +1001,79 @@ def _payload_summary(module, payload):
     return {"module": module}
 
 
-def _web_url(target: str) -> str:
-    if "://" in target:
-        return target
-    if target.startswith("[") and target.endswith("]"):
-        host = target
-    elif ":" in target and target.count(":") > 1:
-        host = f"[{target}]"
-    else:
-        host = target
-    return f"https://{host}"
-
-
 def _safe_target(target: str) -> str:
     parsed = urlsplit(target)
     if not parsed.scheme:
         return target
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+
+
+def _discovered_endpoints(target: str, module: str, assessment: ScanResult) -> list[str]:
+    authorized_hosts = {target}
+    authorized_hosts.update(assessment.targets)
+    authorized_hosts.update(
+        assessment.metadata.get("resolved_targets", {}).get(target, [])
+    )
+    evidence_by_id = {item.id: item for item in assessment.evidence}
+    observed_ports = {
+        (
+            item.asset_id,
+            item.value.get("protocol"),
+            item.value.get("number"),
+            item.value.get("service", ""),
+        )
+        for item in assessment.observations
+        if item.kind == "network.port"
+        and item.evidence_ids
+        and all(identifier in evidence_by_id for identifier in item.evidence_ids)
+    }
+    endpoints = []
+    for host in assessment.hosts:
+        if host.address not in authorized_hosts:
+            continue
+        for port in host.ports:
+            if (
+                port.state.lower() != "open"
+                or port.number is None
+                or port.protocol.lower() != "tcp"
+            ):
+                continue
+            service = port.service.lower().replace("_", "-")
+            scheme = ""
+            is_https = "https" in service or "ssl/http" in service
+            if is_https or (
+                module == "tls" and ("ssl" in service or "tls" in service)
+            ):
+                scheme = "https"
+            elif "http" in service:
+                scheme = "http"
+            if not scheme or (module == "tls" and scheme != "https"):
+                continue
+            if (
+                host.address,
+                port.protocol,
+                port.number,
+                port.service,
+            ) not in observed_ports:
+                continue
+            hostname = target if not _is_ip(target) else host.address
+            bracketed = (
+                f"[{hostname}]"
+                if ":" in hostname and not hostname.startswith("[")
+                else hostname
+            )
+            endpoints.append(f"{scheme}://{bracketed}:{port.number}/")
+    return list(dict.fromkeys(endpoints))
+
+
+def _is_ip(value: str) -> bool:
+    from ipaddress import ip_address
+
+    try:
+        ip_address(value)
+    except ValueError:
+        return False
+    return True
 
 
 def _add_network_observations(result: ScanResult) -> None:

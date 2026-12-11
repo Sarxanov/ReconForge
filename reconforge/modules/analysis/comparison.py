@@ -36,7 +36,8 @@ def compare_scans(previous: ScanResult, current: ScanResult) -> dict[str, object
             if old_host_states[address] != new_host_states[address]
         ],
         "new_findings": sorted(new_findings.keys() - old_findings.keys()),
-        "resolved_findings": sorted(old_findings.keys() - new_findings.keys()),
+        "findings_no_longer_observed": sorted(old_findings.keys() - new_findings.keys()),
+        "resolved_findings": [],
         "severity_changes": [
             {
                 "finding_id": finding_id,
@@ -53,6 +54,10 @@ def compare_scans(previous: ScanResult, current: ScanResult) -> dict[str, object
         "service_absence_note": (
             "Services absent from the newer assessment were not observed; this does not prove "
             "that they were removed or are no longer available."
+        ),
+        "finding_absence_note": (
+            "Findings absent from the newer assessment were not observed; this does not prove "
+            "that the underlying issue was resolved."
         ),
     }
 

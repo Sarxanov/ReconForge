@@ -75,9 +75,25 @@ def test_database_saves_history_assets_findings_and_retrieves(tmp_path):
     assert saved.report_metadata[0].path == "reports/test.html"
 
 
+def test_import_completion_does_not_misreport_elapsed_scan_duration(tmp_path):
+    from reconforge.nmap_parser import parse_nmap_xml
+
+    result = parse_nmap_xml("tests/fixtures/sample_scan.xml")
+    result.scan_type = "nmap-import"
+    CoreEngine._complete_result(result)
+
+    assert result.start_time.startswith("2023-")
+    assert result.end_time
+    assert result.metadata["duration_ms"] is None
+    assert all(asset.first_seen and asset.last_seen for asset in result.assets)
+
+
 def test_database_round_trips_normalized_evidence_and_module_results(tmp_path):
     database = Database(tmp_path / "history.sqlite3")
     result = _result()
+    result.assets.append(
+        Asset("service/https", "127.0.0.1", asset_type="service")
+    )
     result.evidence = [Evidence("evidence-1", "fixture", "observed port 443")]
     result.observations = [
         Observation(
@@ -259,6 +275,23 @@ def test_database_rejects_references_to_missing_evidence(tmp_path):
         )
     ]
     with pytest.raises(ValueError, match="missing evidence"):
+        database.save_scan(result)
+
+
+def test_database_rejects_observations_and_relationships_without_assets(tmp_path):
+    database = Database(tmp_path / "history.sqlite3")
+    result = _result()
+    result.observations = [
+        Observation("orphan", "missing-asset", "test.fact", {}, "fixture")
+    ]
+    with pytest.raises(ValueError, match="missing asset"):
+        database.save_scan(result)
+
+    result.observations = []
+    result.relationships = [
+        Relationship("orphan-relation", "127.0.0.1", "missing-asset", "links_to")
+    ]
+    with pytest.raises(ValueError, match="missing assets"):
         database.save_scan(result)
 
 

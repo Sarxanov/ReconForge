@@ -234,7 +234,12 @@ class NmapIntegration:
                 started_at=execution_started,
                 ended_at=datetime.now(timezone.utc).isoformat(),
                 error="; ".join(parsing_errors),
-                summary={"families_parsed": len(parsed_results)},
+                summary={
+                    "families_parsed": len(parsed_results),
+                    "hosts": len(result.hosts),
+                    "ports": sum(len(host.ports) for host in result.hosts),
+                    "observation_count": len(result.observations),
+                },
             ),
         ]
         result.targets = checked

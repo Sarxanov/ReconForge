@@ -13,28 +13,37 @@ reconforge -web -tls lab.example.test
 reconforge -web http://127.0.0.1/
 reconforge -tls https://localhost
 reconforge -dns -web lab.example.test
-reconforge -scan -web 192.0.2.10 --yes
+reconforge -scan -web 192.0.2.10
 ```
 
 `-A` selects every known module and takes precedence over other flags. Each
-selected module reports `completed`, `partial`, `failed`, `skipped`, or
-`unavailable`; failures do not stop independent modules. The current implemented
+selected module reports `completed`, `partial`, `failed`, `skipped`,
+`not_applicable`, or `unavailable`; failures do not stop independent modules. The current implemented
 modules are network scan, advanced web inspection, DNS record intelligence
 (A/AAAA/CNAME/MX/NS/TXT/SOA), and verified TLS inspection. OSINT, vulnerability
 intelligence, and visualization are reported as unavailable until implemented.
 HTTP(S) URLs are restricted to `-web`/`-tls`; network scans and DNS require a
 hostname or IP target.
 
-Active work prompts for operator confirmation. `--yes` is intended only for
-scripted assessments that already have explicit authorization. A run creates
-scope for only its supplied target. DNS results are evidence, not permission to
-expand active scope; no discovered host is scanned automatically. HTTP
+Active work starts immediately after mandatory scope validation; this does not
+assert authorization.
+A run creates scope for only its supplied target. DNS results are evidence, not
+permission to expand active scope; no discovered host is scanned automatically. HTTP
 connections use pinned, validated DNS answers and redirects are not followed
 outside the target's authorized scope. Web inspection may make same-origin
 requests for `robots.txt` and `sitemap.xml`; it does not crawl page links.
 
-Reports are automatically attempted in Markdown, self-contained HTML, and JSON
-under `reports/`. History defaults to
+When `-scan` is selected, identified open HTTP(S) services supply endpoint
+scheme and port to the Web/TLS modules; endpoints are attempted independently.
+Without network discovery, bare Web targets use only the fixed default HTTP and
+HTTPS endpoints, while bare TLS targets use the HTTPS default. Explicit URL
+scheme, port, path, and query are preserved during inspection, but query values
+are omitted from persisted report targets. Use `--no-color` to disable Rich
+styling; piped output is plain text.
+
+Reports are automatically generated in Markdown and JSON under `reports/`.
+HTML is available only through explicit `report --format html` or
+`analyze --format html` export. History defaults to
 `~/.local/share/reconforge/history.sqlite3`. Override paths with:
 
 ```bash

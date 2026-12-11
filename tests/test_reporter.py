@@ -13,7 +13,7 @@ def test_report_contains_hosts_services_and_safe_special_characters():
     report = generate_report(scan)
     assert "192.0.2.1" in report
     assert "A\\|B" in report
-    assert "No HTTP inspection was requested." in report
+    assert "Web assessment was not requested." in report
 
 
 def test_report_write_refuses_overwrite(tmp_path: Path):

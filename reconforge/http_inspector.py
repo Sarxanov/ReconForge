@@ -295,7 +295,7 @@ def _pinned_request(
 def inspect_http_url(
     url: str,
     timeout: float = 10.0,
-    user_agent: str = "ReconForge/3.0 (authorized security assessment)",
+    user_agent: str = "ReconForge/3.0.1 (authorized security assessment)",
     *,
     scope: ScopeManager | None = None,
     confirmed: bool = False,

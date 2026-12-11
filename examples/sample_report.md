@@ -1,68 +1,92 @@
-# ReconForge 2.0 Assessment Report
+# ReconForge Assessment Report
 
-> Illustrative report generated from the repository's sample XML fixture; these are not live scan results.
+## 1. Report Header
 
-**Product:** THE PENTESTER'S SWISS ARMY KNIFE
+Generated: 2024-01-01T00:00:00+00:00
+Assessment ID: `sample-fixture`
 
-**Generated:** 2026-12-10T00:00:00+00:00
-**Assessment ID:** `sample-fixture`
-**Assessment type:** nmap-import
-**Status:** completed
-**Started:** 2023-11-14T22:13:20+00:00
-**Completed:** 2026-12-10T00:00:00+00:00
-**Scope:** 192.0.2.10, 192.0.2.11
-**Input:** `tests/fixtures/sample_scan.xml`
+## 2. Executive Summary
 
-## Executive Summary
+Assessment **COMPLETED** for the explicitly supplied scope (192.0.2.10, 192.0.2.11).
 
-- Hosts discovered: **2**
-- Hosts with open ports: **1**
-- Open services: **2**
-- HTTP inspections: **0**
-- Security findings: **0**
+Observed 2 host(s), 0 distinct asset(s), 2 open service endpoint(s), and 0 evidence-backed finding(s). No finding does not establish that no vulnerabilities exist.
 
-## Discovered Assets
+Open services: **2**
 
-- `192.0.2.10` (app.example.test)
-- `192.0.2.11`
+## 3. Assessment Overview
 
-## Host Analysis
+| Field | Value |
+| --- | --- |
+| Product | ReconForge 3.0.1 |
+| Assessment ID | `sample-fixture` |
+| Type | nmap |
+| Status | completed |
+| Scope | 192.0.2.10, 192.0.2.11 |
+| Started | 2023-11-14T22:13:20+00:00 |
+| Completed | not recorded |
+| Duration | not recorded ms |
+| Input | tests/fixtures/sample_scan.xml |
 
-### 192.0.2.10 (app.example.test)
+## 4. Assessment Statistics
 
-**State:** up
+| Measure | Count |
+| --- | ---: |
+| Hosts observed | 2 |
+| Distinct assets (by asset ID) | 0 |
+| Open host/port/protocol tuples | 2 |
+| Normalized observations | 4 |
+| Evidence records | 4 |
+| Findings | 0 |
+| Operational errors | 0 |
 
-| Port | Protocol | State | Service | Product | Version | Extra information |
-| ---: | --- | --- | --- | --- | --- | --- |
-| 22 | tcp | open | ssh | OpenSSH | 9.0 | protocol 2.0 |
-| 443 | tcp | open | https | nginx | 1.24 | |
+## 5. Discovered Assets
 
-### 192.0.2.11
+No assets were recorded by the executed modules.
 
-**State:** down
+## 6. Open Ports and Services
 
-No ports were reported.
+| Host | Port | Protocol | Service | Product | Version |
+| --- | ---: | --- | --- | --- | --- |
+| 192.0.2.10 | 22 | tcp | ssh | OpenSSH | 9.0 |
+| 192.0.2.10 | 443 | tcp | https | nginx | 1.24 |
 
-## HTTP Inspection Results
+## 7. Web Assessment
 
-No HTTP inspection was requested.
+Web assessment was not requested.
 
-## DNS Observations
+## 8. DNS Assessment
 
-No DNS lookup was requested.
+DNS record queries were not requested.
 
-## TLS Inspection Results
+## 9. TLS Assessment
 
-No TLS inspection was requested.
+TLS assessment was not requested.
 
-## Security Findings
+## 10. Security Findings
 
-No security findings were recorded.
+No findings were recorded. This does not establish that no vulnerabilities exist.
 
-## Limitations
+## 11. Module Execution
 
-Results reflect only the supplied scan data and explicitly requested HTTP inspections. Service banners and configuration observations do not establish exploitability.
+| Module | Status | Duration (ms) | Observations | Error |
+| --- | --- | ---: | ---: | --- |
+| nmap.xml.parse | COMPLETED | not recorded | 4 | — |
 
-## Conclusion
+## 12. Recommendations
 
-This report contains observations from the sample Nmap XML fixture and any explicitly requested HTTP inspections. Missing security headers are informational observations and are not, by themselves, proof of a vulnerability.
+No evidence-specific recommendations were generated. Review the observed data and validate it against the authorized system's requirements.
+
+## 13. Limitations
+
+Results represent only collected observations. An open port is not by itself a vulnerability, and an observation is not automatically a finding.
+
+## 14. Evidence and Provenance
+
+| Observation | Asset | Source | Evidence references | Observed at |
+| --- | --- | --- | --- | --- |
+| network.host_state | 192.0.2.10 | nmap-xml | evidence-9e2a347836c4825975cd (nmap-xml) | 2023-11-14T22:13:20+00:00 |
+| network.port | 192.0.2.10 | nmap-xml | evidence-1f137b0802bb5131dd02 (nmap-xml) | 2023-11-14T22:13:20+00:00 |
+| network.port | 192.0.2.10 | nmap-xml | evidence-74bf3a9be2a51739262e (nmap-xml) | 2023-11-14T22:13:20+00:00 |
+| network.host_state | 192.0.2.11 | nmap-xml | evidence-53be08919a6812bf6619 (nmap-xml) | 2023-11-14T22:13:20+00:00 |
+
+Evidence records retained: **4**.

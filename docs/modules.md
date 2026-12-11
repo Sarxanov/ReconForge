@@ -17,19 +17,21 @@ not proof of removal.
 
 ## `web.inspect`
 
-`-web` makes a bounded GET inspection of one explicitly scoped HTTP(S) endpoint.
-It pins validated destination addresses, checks every redirect, limits response
-bytes and total duration, and stores no cookie values or names. It records
-response headers/status/content metadata, cookie security attributes, redirect
-chains, passive technology and HTML metadata, and informational/low-confidence
-security-header observations. On HTML responses it may also request same-origin
-`robots.txt` and `sitemap.xml`; page links and discovered hosts are never
-crawled.
+`-web` makes bounded GET inspections of explicitly scoped HTTP(S) endpoints.
+An explicit URL preserves its scheme, port, and path. When `-scan` is selected,
+validated open-service observations identify exact HTTP endpoints, including
+non-standard ports; each is attempted independently. A standalone bare target
+uses only fixed default HTTP and HTTPS endpoints. It pins validated destination
+addresses, checks every redirect, limits response bytes and total duration, and
+stores no cookie values or names. Same-origin `robots.txt` and `sitemap.xml`
+checks may be made for HTML responses; page links and discovered hosts are
+never crawled.
 
 ## `dns`
 
 `-dns` independently queries A, AAAA, CNAME, MX, NS, TXT, and SOA for one
-authorized hostname using `dnspython`. Queries have a shared timeout budget,
+authorized hostname using `dnspython`. An IP-only target is `not_applicable`;
+reverse DNS is not substituted for forward record queries. Queries have a shared timeout budget,
 bounded record counts, and per-type statuses for answers, empty responses,
 NXDOMAIN, timeout, and resolver failures. Results are evidence-backed and do
 not expand active scope or trigger scans of returned addresses.
@@ -42,6 +44,10 @@ certificate subject/issuer, SANs, validity dates, expiry, hostname match,
 negotiated protocol, and chain validation status. The verified chain length is
 included when exposed by the Python runtime. Certificate errors are not
 silently accepted.
+
+With a selected network scan, TLS endpoints are selected only from validated
+open services identified as HTTPS/TLS. For bare targets without network
+discovery, explicitly selecting `-tls` checks the bounded default HTTPS endpoint.
 
 ## Not yet implemented
 

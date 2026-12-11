@@ -15,13 +15,18 @@ import sys
 from urllib.parse import urlsplit, urlunsplit
 
 from . import __version__
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
 from .config import Config
 from .core.engine import CoreEngine
 from .core.exceptions import ConfigurationError, ScopeError
 from .core.models import Asset, Finding, ScanResult, Severity
 from .core.registry import built_in_registry
 from .core.orchestrator import AssessmentOrchestrator, MODULES
-from .core.scope import ScopeManager
+from .core.scope import ScopeManager, normalize_target
 from .http_inspector import HttpInspectionError, HttpInspectionResult, inspect_http_url
 from .integrations.nmap import NmapError, NmapIntegration
 from .modules.analysis.comparison import compare_scans
@@ -36,21 +41,21 @@ from .storage.database import Database
 def build_maintenance_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="reconforge",
-        description="ReconForge 3.0 — THE PENTESTER'S SWISS ARMY KNIFE",
+        description="ReconForge 3.0.1 — authorized reconnaissance and assessment",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--config", help="Configuration file (default: ~/.config/reconforge/config.ini).")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable diagnostic logging.")
     parser.add_argument("-q", "--quiet", action="store_true", help="Suppress non-error output.")
+    parser.add_argument("--no-color", action="store_true", help="Disable terminal colors.")
     commands = parser.add_subparsers(dest="command")
 
     commands.add_parser("doctor", help="Check configuration and optional tool availability.")
     commands.add_parser("modules", help="List trusted built-in modules and their status.")
 
-    scan = commands.add_parser("scan", help="Run a confirmed, scoped Nmap service scan.")
+    scan = commands.add_parser("scan", help="Run a scoped Nmap service scan.")
     scan.add_argument("target", help="One target that must already be authorized in legacy scope.")
     scan.add_argument("--timeout", type=float, default=600.0, help="Nmap timeout (maximum 3600 seconds).")
-    scan.add_argument("--yes", action="store_true", help="Confirm the displayed authorized targets.")
 
     analyze = commands.add_parser("analyze", help="Import Nmap XML and generate a report.")
     analyze.add_argument("-i", "--input", required=True, help="Path to Nmap XML input.")
@@ -59,7 +64,6 @@ def build_maintenance_parser() -> argparse.ArgumentParser:
     analyze.add_argument("--url", action="append", default=[], help="Explicit in-scope URL for optional HTTP inspection.")
     analyze.add_argument("--http", action="store_true", help="Opt in to inspection of supplied --url values.")
     analyze.add_argument("--timeout", type=float, default=10.0, help="HTTP timeout in seconds.")
-    analyze.add_argument("--yes", action="store_true", help="Confirm all displayed HTTP targets.")
     analyze.add_argument("--force", action="store_true", help="Overwrite an existing report.")
 
     web = commands.add_parser("web", help="Inspect one explicitly authorized web/DNS target.")
@@ -68,14 +72,12 @@ def build_maintenance_parser() -> argparse.ArgumentParser:
     web_target.add_argument("--dns", help="Resolve one explicitly in-scope hostname.")
     web.add_argument("--tls", action="store_true", help="Also inspect HTTPS certificate and negotiated TLS.")
     web.add_argument("--timeout", type=float, default=10.0, help="HTTP timeout in seconds.")
-    web.add_argument("--yes", action="store_true", help="Confirm the displayed target.")
 
     legacy_http = commands.add_parser(
         "inspect-http", help="Compatibility alias for one explicit web inspection."
     )
     legacy_http.add_argument("--url", required=True, help="Explicit in-scope HTTP(S) URL.")
     legacy_http.add_argument("--timeout", type=float, default=10.0)
-    legacy_http.add_argument("--yes", action="store_true")
 
     commands.add_parser("assets", help="List assets observed in saved assessments.")
 
@@ -103,7 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the positional-target module selection CLI."""
     parser = argparse.ArgumentParser(
         prog="reconforge",
-        description="ReconForge 3.0 — One command. Multiple intelligence engines.",
+        description="ReconForge 3.0.1 — One command. Multiple intelligence engines.",
         epilog=(
             "Examples: reconforge -A lab.example.test; "
             "reconforge -scan -web 192.0.2.10"
@@ -128,12 +130,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "target",
         nargs="?",
-        help="One IPv4/IPv6 address or hostname; HTTP(S) URLs are web/TLS-only.",
-    )
-    parser.add_argument(
-        "--yes",
-        action="store_true",
-        help="Confirm that you are authorized to assess the displayed target.",
+        help="One IPv4/IPv6 address or hostname, or an HTTP(S) URL for web/TLS.",
     )
     parser.add_argument("--timeout", type=float, default=30.0, help="Per-module timeout in seconds.")
     parser.add_argument("--output-dir", help="Assessment report directory.")
@@ -142,19 +139,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="SQLite assessment history path.",
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable diagnostic logging.")
+    parser.add_argument("--no-color", action="store_true", help="Disable terminal colors.")
     return parser
-
-
-def _confirm(targets: list[str], yes: bool) -> bool:
-    print("Target(s) for this operation — confirm you are authorized to assess them:")
-    for target in targets:
-        print(f"  - {target}")
-    if yes:
-        return True
-    try:
-        return input("Proceed? [y/N] ").strip().lower() in {"y", "yes"}
-    except EOFError:
-        return False
 
 
 def _render(scan: ScanResult, fmt: str, http_results=()) -> str:
@@ -203,7 +189,6 @@ def _run_maintenance(args: argparse.Namespace) -> int:
         else:
             emit(f"Path: {config.path}")
             emit(f"Authorized targets: {', '.join(config.targets)}")
-            emit(f"Require confirmation: {str(config.require_confirmation).lower()}")
             emit(f"Output directory: {config.output_directory}")
             emit(f"Database: {config.database_path}")
             emit(f"Network enabled: {str(config.network_enabled).lower()}")
@@ -237,9 +222,6 @@ def _run_maintenance(args: argparse.Namespace) -> int:
         if not config.web_enabled:
             raise RuntimeError("Web module is disabled in configuration")
         url = config.scope.validate_url(args.url)
-        if not _confirm([url], args.yes):
-            emit("HTTP inspection cancelled.")
-            return 1
         inspection = inspect_http_url(
             url, timeout=args.timeout, scope=config.scope, confirmed=True
         )
@@ -259,9 +241,6 @@ def _run_maintenance(args: argparse.Namespace) -> int:
             raise NmapError(
                 "Configured URL targets are web-only; select IP, CIDR, or hostname targets for Nmap"
             )
-        if not _confirm(targets, args.yes):
-            emit("Scan cancelled.")
-            return 1
         prepared = [config.scope.resolve_target(target) for target in targets]
         for target in prepared:
             emit(f"Resolved scan destinations: {target.display}")
@@ -277,20 +256,18 @@ def _run_maintenance(args: argparse.Namespace) -> int:
         if args.http and len(args.url) > 20:
             raise HttpInspectionError("A single analysis can inspect at most 20 URLs")
         http_results: list[HttpInspectionResult] = []
+        urls = []
         if args.http:
             if not config.web_enabled:
                 raise RuntimeError("Web module is disabled in configuration")
             urls = [config.scope.validate_url(url) for url in args.url]
-            if not _confirm(urls, args.yes):
-                emit("HTTP inspection cancelled.")
-                return 1
         result = engine.import_nmap_xml(args.input)
         if args.http:
             http_results = [
                 inspect_http_url(
                     url, timeout=args.timeout, scope=config.scope, confirmed=True
                 )
-                for url in args.url
+                for url in urls
             ]
             operational_errors = [
                 {"url": inspection.url, "error": inspection.error}
@@ -330,8 +307,8 @@ def _run_maintenance(args: argparse.Namespace) -> int:
             raise RuntimeError("Web module is disabled in configuration")
         if args.dns:
             target = args.dns
-            if not _confirm([_safe_display_target(target)], args.yes):
-                emit("DNS lookup cancelled.")
+            if _is_ip_target(target):
+                emit("DNS resolution is not applicable to an IP target.", file=sys.stderr)
                 return 1
             addresses = resolve_authorized_target(
                 target, config.scope, confirmed=True
@@ -358,9 +335,6 @@ def _run_maintenance(args: argparse.Namespace) -> int:
         url = config.scope.validate_url(args.url)
         if args.tls and not url.lower().startswith("https://"):
             raise ValueError("--tls requires an https:// URL")
-        if not _confirm([url], args.yes):
-            emit("Web inspection cancelled.")
-            return 1
         inspection = inspect_http_url(
             url, timeout=args.timeout, scope=config.scope, confirmed=True
         )
@@ -507,11 +481,15 @@ def _is_maintenance_invocation(argv: list[str]) -> bool:
         if item == "--config":
             index += 2
             continue
-        if item in {"-v", "--verbose", "-q", "--quiet"}:
+        if item in {"-v", "--verbose", "-q", "--quiet", "--no-color"}:
             index += 1
             continue
         return item in commands
     return False
+
+
+def _is_ip_target(value: str) -> bool:
+    return normalize_target(value).is_ip
 
 
 def _handle_exception(exc: Exception, verbose: bool) -> int:
@@ -538,25 +516,24 @@ def _run_assessment(args: argparse.Namespace) -> int:
         print("Error: a positional target is required for the selected module(s).", file=sys.stderr)
         return 2
     try:
-        if "://" in args.target:
+        if "/" in args.target and "://" not in args.target:
+            raise ScopeError(
+                "Target must be one IPv4/IPv6 address or hostname, not a CIDR"
+            )
+        identity = normalize_target(args.target)
+        if identity.is_url:
             if any(module in selected for module in ("scan", "dns")):
                 raise ScopeError(
                     "HTTP(S) URLs can only be used with the web and TLS modules"
                 )
             scope = ScopeManager([args.target])
-            target = scope.validate_url(args.target)
+            scope.validate_url(identity.canonical)
+            target = identity.original.strip()
         else:
-            if "/" in args.target:
-                raise ScopeError(
-                    "Target must be one IPv4/IPv6 address or hostname, not a CIDR"
-                )
-            scope = ScopeManager([args.target])
-            target = scope.validate_target(args.target, resolve=False)
+            scope = ScopeManager([identity.canonical])
+            target = scope.validate_target(identity.canonical, resolve=False)
     except ScopeError as exc:
         return _handle_exception(exc, args.verbose)
-    if not _confirm([_safe_display_target(target)], args.yes):
-        print("Assessment cancelled.")
-        return 1
     try:
         output_directory, database_path = _assessment_paths(args)
         orchestrator = AssessmentOrchestrator(
@@ -564,18 +541,157 @@ def _run_assessment(args: argparse.Namespace) -> int:
             output_directory,
             timeout=args.timeout,
         )
-        result = orchestrator.run(
-            target, selected, confirmed=True, scope=scope
-        )
+        if not getattr(args, "quiet", False) and sys.stderr.isatty():
+            progress_console = Console(
+                file=sys.stderr,
+                no_color=args.no_color,
+                markup=False,
+                highlight=False,
+            )
+            with progress_console.status(
+                "Running scoped assessment...", spinner="dots"
+            ):
+                result = orchestrator.run(target, selected, scope=scope)
+        else:
+            result = orchestrator.run(target, selected, scope=scope)
     except (OSError, sqlite3.Error, ValueError, ScopeError) as exc:
         return _handle_exception(exc, args.verbose)
-    print(f"Assessment {result.scan_id}: {result.status} — {_safe_display_target(target)}")
-    for module in result.module_results:
-        suffix = f" ({module.error})" if module.error else ""
-        print(f"  {module.module}: {module.status}{suffix}")
-    for report in result.report_metadata:
-        print(f"  report: {report.path}")
+    _display_assessment(result, target, no_color=args.no_color)
     return 0 if result.status == "completed" else 1
+
+
+def _display_assessment(scan: ScanResult, target: str, *, no_color: bool) -> None:
+    console = Console(
+        file=sys.stdout,
+        no_color=no_color,
+        force_terminal=bool(sys.stdout.isatty()),
+        markup=False,
+        highlight=False,
+    )
+    console.print(
+        Panel(
+            Text(f"RECONFORGE {__version__}\nAuthorized reconnaissance and assessment", style="bold white"),
+            border_style="magenta",
+            title="ReconForge",
+        )
+    )
+    overview = Table(title="Assessment", show_header=True, header_style="cyan")
+    overview.add_column("Field", style="cyan")
+    overview.add_column("Value", overflow="fold")
+    for label, value in (
+        ("Target", _safe_display_target(target)),
+        ("Assessment ID", scan.scan_id),
+        ("Scope", ", ".join(scan.targets) or "not recorded"),
+        ("Started", scan.start_time or "not recorded"),
+        ("Completed", scan.end_time or "not recorded"),
+        ("Status", scan.status),
+    ):
+        overview.add_row(label, value)
+    console.print(overview)
+
+    modules = Table(title="Module execution", header_style="cyan")
+    modules.add_column("Module")
+    modules.add_column("Status")
+    modules.add_column("Duration", justify="right")
+    modules.add_column("Observations", justify="right")
+    modules.add_column("Error", overflow="fold")
+    colors = {
+        "completed": "green",
+        "partial": "yellow",
+        "failed": "red",
+        "skipped": "dim",
+        "not_applicable": "dim",
+        "unavailable": "dim",
+    }
+    for item in scan.module_results:
+        modules.add_row(
+            item.module,
+            Text(item.status, style=colors.get(item.status, "white")),
+            str(item.summary.get("duration_ms", "—")),
+            str(item.summary.get("observation_count", 0)),
+            item.error,
+        )
+    console.print(modules)
+
+    hosts = Table(title="Discovered hosts", header_style="cyan")
+    hosts.add_column("Address")
+    hosts.add_column("State")
+    hosts.add_column("Hostnames", overflow="fold")
+    hosts_by_address = {host.address: host for host in scan.hosts}
+    for host in hosts_by_address.values():
+        hosts.add_row(host.address, host.state, ", ".join(host.hostnames) or "—")
+    if hosts.row_count:
+        console.print(hosts)
+
+    ports = Table(title="Discovered open services", header_style="cyan")
+    ports.add_column("Host")
+    ports.add_column("Port", justify="right")
+    ports.add_column("Protocol")
+    ports.add_column("Service")
+    ports.add_column("Product / version")
+    unique_services = {}
+    for host in scan.hosts:
+        for port in host.ports:
+            if port.state.lower() == "open":
+                unique_services.setdefault(
+                    (host.address, port.protocol, port.number), (host, port)
+                )
+    for host, port in unique_services.values():
+        ports.add_row(
+            host.address,
+            str(port.number or "unknown"),
+            port.protocol,
+            port.service or "unknown",
+            " ".join(item for item in (port.product, port.version) if item),
+        )
+    if ports.row_count:
+        console.print(ports)
+
+    web_items = scan.metadata.get("http_inspections", [])
+    if not web_items and isinstance(scan.metadata.get("http"), dict):
+        web_items = [scan.metadata["http"]]
+    if web_items:
+        web = Table(title="Web endpoints", header_style="cyan")
+        web.add_column("Endpoint", overflow="fold")
+        web.add_column("HTTP status")
+        web.add_column("Result", overflow="fold")
+        for item in web_items:
+            web.add_row(
+                str(item.get("url", "")),
+                str(item.get("status_code") or "—"),
+                str(item.get("error") or "inspected"),
+            )
+        console.print(web)
+
+    if scan.findings:
+        findings = Table(title="Evidence-backed findings", header_style="cyan")
+        findings.add_column("Severity")
+        findings.add_column("Finding")
+        findings.add_column("Asset", overflow="fold")
+        for finding in scan.findings:
+            style = {
+                Severity.CRITICAL: "bold red",
+                Severity.HIGH: "red",
+                Severity.MEDIUM: "yellow",
+                Severity.LOW: "cyan",
+                Severity.INFORMATIONAL: "dim",
+            }[finding.severity]
+            findings.add_row(
+                Text(finding.severity.value.upper(), style=style),
+                finding.title,
+                finding.affected_asset,
+            )
+        console.print(findings)
+    console.print(
+        Text(
+            f"Overall: {scan.status} · {len({item.id for item in scan.assets})} asset(s) · "
+            f"{len(unique_services)} "
+            "open port(s)",
+            style=colors.get(scan.status, "white"),
+        )
+    )
+    for report in scan.report_metadata:
+        console.print(f"{report.format}: {report.path}")
 
 
 def _select_modules(args: argparse.Namespace) -> list[str]:

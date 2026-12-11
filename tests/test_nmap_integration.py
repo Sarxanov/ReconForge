@@ -40,6 +40,10 @@ def test_nmap_invocation_uses_fixed_args_and_scoped_target():
     }
     assert result.metadata["raw_xml_evidence"]
     assert any(item.value == XML for item in result.evidence)
+    parse_result = next(
+        item for item in result.module_results if item.module == "nmap.xml.parse"
+    )
+    assert parse_result.summary["observation_count"] == len(result.observations)
     assert run.call_args.kwargs["timeout"] == pytest.approx(600.0)
 
 
