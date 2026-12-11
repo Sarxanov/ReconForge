@@ -1,8 +1,8 @@
-# ReconForge 3.0 development
+# ReconForge 3.0.1
 
 **THE PENTESTER'S SWISS ARMY KNIFE**
 
-ReconForge is a Linux-first command-line toolkit for authorized reconnaissance and non-exploitative security configuration assessment. The 3.0 development CLI accepts a positional target and orchestrates explicitly registered network, web, DNS, and TLS modules into a saved assessment with automatic reports.
+ReconForge is a Linux-first command-line toolkit for authorized reconnaissance and non-exploitative security configuration assessment. The CLI accepts a positional target and orchestrates explicitly registered network, web, DNS, and TLS modules into a saved assessment with Markdown and JSON reports.
 
 ReconForge is an assessment aid, not an exploitation framework. It does not implement credential attacks, exploitation, stealth, persistence, or security-control bypasses.
 
@@ -10,7 +10,7 @@ ReconForge is an assessment aid, not an exploitation framework. It does not impl
 
 - Import existing Nmap XML and preserve host, hostname, port state, and service metadata.
 - Normalize imported host and port data into typed observations linked to source evidence and module status.
-- Invoke Nmap with a fixed `-sV --version-light -T3` profile after explicit per-run authorization confirmation.
+- Invoke Nmap with a fixed `-sV --version-light -T3` profile after mandatory scope validation.
 - Inspect one HTTP(S) endpoint with bounded response sizes and an overall timeout, validated redirects, cookie attribute checks, page metadata, and same-origin robots/sitemap metadata.
 - Resolve one authorized hostname at a time (system resolver A/AAAA results only), validate all answers, and pin the resulting IP addresses for active connections.
 - Query A, AAAA, CNAME, MX, NS, TXT, and SOA records using bounded DNS queries; discovered addresses are never scanned automatically.
@@ -18,7 +18,8 @@ ReconForge is an assessment aid, not an exploitation framework. It does not impl
 - Preserve bounded Nmap XML evidence, normalize network observations, and compare hosts/services with prior assessments using cautious "no longer observed" language.
 - Store scans, assets, observations, evidence, findings, module results, relationships, and report paths in a versioned local SQLite database.
 - Compare observed assets, open services, and findings without claiming that an absent asset was removed.
-- Automatically generate Markdown, self-contained HTML, and JSON reports; existing files are protected.
+- Automatically generate Markdown and JSON reports; HTML remains available only through explicit report export.
+- Present assessment results with Rich tables and a dark-violet accent; piped output stays plain.
 - Load only built-in modules registered in code; arbitrary plugin files are never auto-executed.
 - OSINT, vulnerability-provider, and graph-visualization modules are explicitly reported as unavailable until implemented.
 - Target-specific authorization is per run and is never loaded from target lists in configuration.
@@ -51,7 +52,7 @@ The positional CLI and orchestrator are implemented for the currently available 
 
 - Python 3.10 or newer
 - Nmap is optional except for `-scan`; XML import and the web modules do not require it.
-- DNS record intelligence uses the lightweight `dnspython` runtime dependency; HTTP, TLS, Nmap XML parsing, storage, and reports otherwise use the Python standard library. Pytest is a development dependency.
+- DNS record intelligence uses `dnspython`; Rich provides terminal presentation. Nmap is optional, and pytest is a development dependency.
 
 ```bash
 git clone https://github.com/Sarxanov/ReconForge.git
@@ -76,12 +77,11 @@ python -m reconforge
 ## Targets and authorization
 
 Ordinary assessments need no configuration file or target registration. Each
-run accepts exactly one IPv4/IPv6 address or hostname (or an HTTP(S) URL for
-`-web`/`-tls`) and prompts the operator
-to confirm authorization. `--yes` is an explicit confirmation for scripted
-use; it does not skip target validation, DNS pinning, or module safety limits.
-The per-run scope contains only the supplied target. DNS discoveries are
-recorded as data and are never automatically scanned.
+run accepts exactly one IPv4/IPv6 address or hostname, or an HTTP(S) URL for
+`-web`/`-tls`. The assessment starts immediately after mandatory scope
+validation; this is not an authorization grant. The per-run scope contains
+only the supplied target. DNS discoveries are recorded as data and are never
+automatically scanned.
 
 ## CLI reference and examples
 
@@ -92,13 +92,17 @@ reconforge -web -tls lab.example.test
 reconforge -web http://127.0.0.1/
 reconforge -tls https://localhost
 reconforge -dns -web lab.example.test
-reconforge -scan -web 192.0.2.10 --yes
+reconforge -scan -web 192.0.2.10
 ```
 
 `-A` takes precedence over individual module flags. A target is required when
-modules are selected; without modules, ReconForge prints concise usage. Each
-assessment displays module status, persists history, and attempts Markdown,
-HTML, and JSON reports. `--output-dir` and `--database` select output paths.
+modules are selected; without modules, ReconForge prints concise usage. If
+network discovery identifies open HTTP(S) services, Web and TLS inspections
+use those observed ports (including non-standard ports). A standalone Web
+assessment of a bare host checks only the bounded default HTTP and HTTPS
+endpoints. Each assessment displays module status, persists history, and
+generates Markdown and JSON reports. `--output-dir` and `--database` select
+output paths; `--no-color` disables terminal color.
 HTTP(S) URL targets are accepted only for `-web` and `-tls`; URLs cannot widen
 the target scope for DNS or network scans.
 
@@ -113,8 +117,8 @@ assessment workflow does not use target lists from configuration.
 
 ## Reports and persistence
 
-- **Markdown** includes assessment metadata, scope, executive summary, assets, open services, web observations, findings, severity counts, recommendations, and limitations.
-- **HTML** is a responsive, offline dark-theme report with escaped untrusted data and no remote scripts, stylesheets, or fonts.
+- **Markdown** includes assessment metadata, scope, summary statistics, assets, open services, web/DNS/TLS results, findings, module execution, recommendations, limitations, and evidence provenance.
+- **HTML** is an explicit export option (`reconforge report ... --format html`), with escaped untrusted data and no remote scripts, stylesheets, or fonts.
 - **JSON** serializes the shared model with stable field names, enum values, nulls, and ISO 8601 timestamps.
 - Reports include module status/duration, evidence-backed normalized observations, sanitized cookie attributes, DNS record/query status, TLS SAN/validation details, and network history comparisons when a prior matching assessment exists.
 - SQLite defaults to `~/.local/share/reconforge/history.sqlite3`; use `--database` to select another path. Reports are written under `reports` by default; use `--output-dir` to change it.
@@ -136,7 +140,7 @@ Tests use fixtures and mocks for HTTP/TLS/DNS and Nmap subprocess behavior. An o
 ## Troubleshooting
 
 - **Nmap unavailable:** install it separately; XML import, web inspection, reporting, and history remain available.
-- **Target rejected:** provide one well-formed address or hostname and confirm it is authorized for this assessment.
+- **Target rejected:** provide one well-formed address, hostname, or supported URL that is authorized for this assessment.
 - **Redirect blocked:** redirects remain restricted to the per-run target scope.
 - **TLS verification failed:** this is reported as an inspection error. ReconForge does not disable certificate checks to obtain a result.
 - **Report exists:** choose a new output directory or pass `--force` to intentionally replace the same generated path.

@@ -3,7 +3,7 @@ import socket
 import pytest
 
 from reconforge.core.exceptions import ScopeError
-from reconforge.core.scope import ResolvedTarget, ScopeManager
+from reconforge.core.scope import ResolvedTarget, ScopeManager, normalize_target
 
 
 def test_ip_cidr_and_ipv6_scope_validation():
@@ -95,6 +95,38 @@ def test_explicit_url_scope_authorizes_only_matching_origin():
         scope.validate_url("https://service.example.test/")
     with pytest.raises(ScopeError):
         scope.validate_target("service.example.test")
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["http://192.0.2.10/path?q=1", "https://[2001:db8::10]:8443/path?q=1"],
+)
+def test_ip_scope_authorizes_http_urls_and_pins_literal_address(url):
+    host = "192.0.2.10" if "192.0.2.10" in url else "2001:db8::10"
+    scope = ScopeManager([host])
+    assert scope.validate_url(url) == url
+    target = scope.resolve_url(url)
+    scope.validate_resolved(target)
+    assert target.addresses == (host,)
+
+
+def test_url_only_scope_authorizes_its_exact_ip_origin():
+    scope = ScopeManager(["https://192.0.2.10:8443/base"])
+    url = "https://192.0.2.10:8443/path?q=1"
+    assert scope.validate_url(url) == url
+    scope.validate_resolved(scope.resolve_url(url))
+    with pytest.raises(ScopeError):
+        scope.validate_url("http://192.0.2.10:8443/")
+
+
+def test_target_normalization_preserves_original_url_and_canonical_identity():
+    supplied = "HTTPS://[2001:DB8::10]:8443/a/b?q=one"
+    normalized = normalize_target(supplied)
+    assert normalized.original == supplied
+    assert normalized.canonical == "https://[2001:db8::10]:8443/a/b?q=one"
+    assert normalized.hostname == "2001:db8::10"
+    assert normalized.port == 8443
+    assert normalized.is_url and normalized.is_ip
 
 
 @pytest.mark.parametrize(

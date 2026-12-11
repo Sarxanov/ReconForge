@@ -75,6 +75,74 @@ class ResolvedTarget:
         return ", ".join(self.addresses)
 
 
+@dataclass(frozen=True)
+class TargetIdentity:
+    """Keep the supplied value separate from its canonical assessment identity."""
+
+    original: str
+    canonical: str
+    hostname: str
+    scheme: str = ""
+    port: int | None = None
+    path: str = ""
+    query: str = ""
+    is_url: bool = False
+    is_ip: bool = False
+
+
+def normalize_target(target: str) -> TargetIdentity:
+    """Parse and normalize an IP, hostname, or HTTP(S) URL consistently."""
+    original = target
+    candidate = target.strip()
+    if not candidate:
+        raise ScopeError("Target must not be empty")
+    if "://" in candidate:
+        parsed, hostname, port = ScopeManager._parse_url(candidate)
+        default_port = 443 if parsed.scheme.lower() == "https" else 80
+        host = f"[{hostname}]" if ":" in hostname else hostname
+        authority = host
+        if parsed.port is not None:
+            authority += f":{port}"
+        canonical = urlsplit(candidate)._replace(
+            scheme=parsed.scheme.lower(), netloc=authority, fragment=""
+        ).geturl()
+        return TargetIdentity(
+            original=original,
+            canonical=canonical,
+            hostname=hostname,
+            scheme=parsed.scheme.lower(),
+            port=port if parsed.port is not None else default_port,
+            path=parsed.path or "/",
+            query=parsed.query,
+            is_url=True,
+            is_ip=_is_ip(hostname),
+        )
+    try:
+        address = ip_address(candidate)
+    except ValueError:
+        return TargetIdentity(
+            original=original,
+            canonical=_normalize_hostname(candidate),
+            hostname=_normalize_hostname(candidate),
+        )
+    ScopeManager._reject_ambiguous_ip(address, candidate)
+    canonical = str(address)
+    return TargetIdentity(
+        original=original,
+        canonical=canonical,
+        hostname=canonical,
+        is_ip=True,
+    )
+
+
+def _is_ip(value: str) -> bool:
+    try:
+        ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
 class ScopeManager:
     """Validates explicit IPs, CIDRs, hostnames, and URL origins."""
 
@@ -158,10 +226,18 @@ class ScopeManager:
             address = None
         if address is not None:
             self._reject_ambiguous_ip(address, candidate)
-            if not self._ip_is_authorized(address):
+            if not self._ip_is_authorized(address) and not self._url_authorizes_host(
+                str(address), scheme, port
+            ):
                 raise ScopeError(f"Target is outside configured scope: {target}")
             canonical = str(address)
-            return self._issue_target(canonical, (canonical,))
+            return self._issue_target(
+                canonical,
+                (canonical,),
+                hostname=canonical if scheme and port is not None else "",
+                scheme=scheme,
+                port=port,
+            )
 
         try:
             network = ip_network(candidate, strict=True)
@@ -288,7 +364,8 @@ class ScopeManager:
     def validate_url(self, url: str) -> str:
         """Validate URL syntax and authorization; does not perform DNS lookup."""
         parsed, hostname, port = self._parse_url(url)
-        if self._host_is_explicitly_authorized(hostname, parsed.scheme.lower(), port):
+        scheme = parsed.scheme.lower()
+        if self._host_is_explicitly_authorized(hostname, scheme, port):
             return url
         try:
             address = ip_address(hostname)
@@ -297,7 +374,9 @@ class ScopeManager:
                 raise ScopeError(f"URL is outside configured scope: {url}")
             return url
         self._reject_ambiguous_ip(address, hostname)
-        if not self._ip_is_authorized(address):
+        if not self._ip_is_authorized(address) and not self._url_authorizes_host(
+            str(address), scheme, port
+        ):
             raise ScopeError(f"URL is outside configured scope: {url}")
         return url
 

@@ -172,6 +172,24 @@ class Database:
         serialized = result.to_dict()
         payload = json.dumps(serialized, sort_keys=True)
         evidence_ids = {item.id for item in result.evidence}
+        asset_ids = {item.id for item in result.assets}
+        if len(asset_ids) != len(result.assets):
+            raise ValueError("Assessment contains duplicate asset IDs")
+        for item in result.observations:
+            if item.asset_id not in asset_ids:
+                raise ValueError(
+                    f"Observation {item.id} references missing asset {item.asset_id}"
+                )
+        for item in result.relationships:
+            missing = {
+                item.source_asset_id,
+                item.target_asset_id,
+            } - asset_ids
+            if missing:
+                raise ValueError(
+                    f"Relationship {item.id} references missing assets: "
+                    + ", ".join(sorted(missing))
+                )
         references = [
             (item.id, item.evidence_ids)
             for item in (*result.observations, *result.relationships, *result.findings)

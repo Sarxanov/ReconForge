@@ -4,14 +4,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import json
 import os
 from pathlib import Path
 from typing import Iterable
 from xml.sax.saxutils import escape
 
 from .http_inspector import HttpInspectionResult
-from .nmap_parser import Host, ScanResult
+from .nmap_parser import ScanResult
 
 
 def _cell(value: object) -> str:
@@ -25,209 +24,282 @@ def generate_report(
     http_results: Iterable[HttpInspectionResult] = (),
     generated_at: datetime | None = None,
 ) -> str:
-    """Return a Markdown report without writing to disk."""
-
+    """Return a concise Markdown report derived from the canonical assessment."""
     timestamp = generated_at or datetime.now(timezone.utc)
-    results = list(http_results)
-    if not results:
-        stored = scan.metadata.get("http_inspections", [])
-        if not stored and isinstance(scan.metadata.get("http"), dict):
-            stored = [scan.metadata["http"]]
-        results = [
-            HttpInspectionResult(
-                url=item.get("url", ""),
-                final_url=item.get("final_url", ""),
-                status_code=item.get("status_code"),
-                headers=item.get("headers", {}),
-                error=item.get("error", ""),
-                response_time_ms=item.get("response_time_ms"),
-                content_type=item.get("content_type", ""),
-                content_length=item.get("content_length"),
-                https_inspected=item.get("https_inspected", False),
-                server=item.get("server", ""),
-                technologies=item.get("technologies", []),
-                cookies=item.get("cookies", []),
-                redirect_chain=item.get("redirect_chain", []),
-                page_metadata=item.get("page_metadata", {}),
-                public_metadata=item.get("public_metadata", {}),
-                response_body_truncated=item.get("response_body_truncated", False),
+    findings_by_id = {item.id: item for item in scan.findings}
+    provided_http_results = list(http_results)
+    for result in provided_http_results:
+        findings_by_id.update({item.id: item for item in result.findings})
+    findings = list(findings_by_id.values())
+    assets_by_id = {item.id: item for item in scan.assets}
+    assets = list(assets_by_id.values())
+    open_ports_by_key = {}
+    for host in scan.hosts:
+        for port in host.ports:
+            if port.state.lower() == "open":
+                open_ports_by_key.setdefault(
+                    (host.address, port.protocol, port.number), (host, port)
+                )
+    open_ports = list(open_ports_by_key.values())
+    distinct_open_ports = set(open_ports_by_key)
+    host_addresses = {host.address for host in scan.hosts if host.address != "unknown"}
+    operational_errors = list(scan.metadata.get("operational_errors", []))
+    for module in scan.module_results:
+        if module.error:
+            operational_errors.append(
+                {"component": module.module, "error": module.error}
             )
-            for item in stored
-        ]
-    asset_lines = [
-        f"- `{_cell(asset.address)}`"
-        + (f" ({_cell(asset.hostname)})" if asset.hostname else "")
-        for asset in scan.assets
-    ] or ["No assets were recorded."]
-    findings = list(scan.findings)
-    findings.extend(finding for result in results for finding in result.findings)
-    findings = list({finding.id: finding for finding in findings}.values())
+    operational_errors = list(
+        {
+            (
+                item.get("component", ""),
+                item.get("target") or item.get("url") or "",
+                item.get("error", ""),
+            ): item
+            for item in operational_errors
+        }.values()
+    )
+    web_items = scan.metadata.get("http_inspections", [])
+    if not web_items and isinstance(scan.metadata.get("http"), dict):
+        web_items = [scan.metadata["http"]]
+    web_items = [item for item in web_items if item]
+    web_items.extend(
+        {
+            "url": item.url,
+            "status_code": item.status_code,
+            "content_type": item.content_type,
+            "error": item.error,
+        }
+        for item in provided_http_results
+    )
+    tls_items = scan.metadata.get("tls_inspections", [])
+    if not tls_items and isinstance(scan.metadata.get("tls"), dict):
+        tls_items = [scan.metadata["tls"]]
+    module_by_name = {item.module: item for item in scan.module_results}
+    duration_ms = scan.metadata.get("duration_ms")
+
     lines = [
         "# ReconForge Assessment Report",
         "",
-        "**Product:** THE PENTESTER'S SWISS ARMY KNIFE",
+        "## 1. Report Header",
         "",
-        f"**Generated:** {timestamp.astimezone(timezone.utc).isoformat()}",
-        f"**Assessment ID:** `{_cell(scan.scan_id)}`",
-        f"**Assessment type:** {_cell(scan.scan_type)}",
-        f"**Status:** {_cell(scan.status)}",
-        f"**Started:** {_cell(scan.start_time or 'not recorded')}",
-        f"**Completed:** {_cell(scan.end_time or 'not recorded')}",
-        f"**Scope:** {_cell(', '.join(scan.targets) or 'Not recorded')}",
-        f"**Input:** `{_cell(scan.input_path or 'not specified')}`",
+        f"Generated: {timestamp.astimezone(timezone.utc).isoformat()}",
+        f"Assessment ID: `{_cell(scan.scan_id)}`",
         "",
-        "## Executive Summary",
+        "## 2. Executive Summary",
         "",
-        f"- Hosts discovered: **{len(scan.hosts)}**",
-        f"- Hosts with open ports: **{sum(any(port.state.lower() == 'open' for port in host.ports) for host in scan.hosts)}**",
-        f"- Open services: **{sum(port.state.lower() == 'open' for host in scan.hosts for port in host.ports)}**",
-        f"- HTTP inspections: **{len(results)}**",
-        f"- Security findings: **{len(findings)}**",
-        f"- Normalized observations: **{len(scan.observations)}**",
+        f"Assessment **{_cell(scan.status.upper())}** for the explicitly supplied scope "
+        f"({ _cell(', '.join(scan.targets) or 'not recorded') }).",
         "",
-        "## Module Execution Summary",
+        f"Observed {len(host_addresses)} host(s), {len(assets)} distinct asset(s), "
+        f"{len(distinct_open_ports)} open service endpoint(s), and {len(findings)} "
+        "evidence-backed finding(s). No finding does not establish that no vulnerabilities exist.",
+        "",
+        f"Open services: **{len(distinct_open_ports)}**",
+        "",
+        "## 3. Assessment Overview",
+        "",
+        "| Field | Value |",
+        "| --- | --- |",
+        f"| Product | ReconForge 3.0.1 |",
+        f"| Assessment ID | `{_cell(scan.scan_id)}` |",
+        f"| Type | {_cell(scan.scan_type)} |",
+        f"| Status | {_cell(scan.status)} |",
+        f"| Scope | {_cell(', '.join(scan.targets) or 'not recorded')} |",
+        f"| Started | {_cell(scan.start_time or 'not recorded')} |",
+        f"| Completed | {_cell(scan.end_time or 'not recorded')} |",
+        f"| Duration | {_cell(duration_ms if duration_ms is not None else 'not recorded')} ms |",
+        f"| Input | {_cell(scan.input_path or 'not applicable')} |",
+        "",
+        "## 4. Assessment Statistics",
+        "",
+        "| Measure | Count |",
+        "| --- | ---: |",
+        f"| Hosts observed | {len(host_addresses)} |",
+        f"| Distinct assets (by asset ID) | {len(assets)} |",
+        f"| Open host/port/protocol tuples | {len(distinct_open_ports)} |",
+        f"| Normalized observations | {len(scan.observations)} |",
+        f"| Evidence records | {len(scan.evidence)} |",
+        f"| Findings | {len(findings)} |",
+        f"| Operational errors | {len(operational_errors)} |",
+        "",
+        "## 5. Discovered Assets",
         "",
     ]
-    if scan.module_results:
-        for module in scan.module_results:
-            detail = f" — {_cell(module.error)}" if module.error else ""
-            duration = module.summary.get("duration_ms")
-            observation_count = module.summary.get("observation_count", 0)
+    if assets:
+        lines.extend(
+            [
+                "| Asset ID | Address | Hostname | Type | First seen | Last seen |",
+                "| --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for asset in assets:
             lines.append(
-                f"- **{_cell(module.module)}:** {_cell(module.status)} "
-                f"({ _cell(duration if duration is not None else 'unknown') } ms; "
-                f"{_cell(observation_count)} observation(s)){detail}"
+                "| "
+                + " | ".join(
+                    _cell(value)
+                    for value in (
+                        asset.id,
+                        asset.address,
+                        asset.hostname or "—",
+                        asset.asset_type,
+                        asset.first_seen or "not recorded",
+                        asset.last_seen or "not recorded",
+                    )
+                )
+                + " |"
             )
     else:
-        lines.append("No module execution status was recorded.")
-    lines.extend(
-        [
-            "",
-            "## Discovered Assets",
-            "",
-            *asset_lines,
-            "",
-            "## Host Analysis",
-            "",
-        ]
-    )
-    if not scan.hosts:
-        lines.append("No hosts were discovered.")
-    for host in scan.hosts:
-        lines.extend(_render_host(host))
-    if results:
-        lines.extend(["## HTTP Inspection Results", ""])
-        for result in results:
-            lines.extend(_render_http_result(result))
+        lines.append("No assets were recorded by the executed modules.")
+    comparison = scan.metadata.get("network_comparison")
+    if isinstance(comparison, dict):
+        lines.extend(["", "### Historical comparison", ""])
+        lines.append(
+            f"- New hosts observed: {len(comparison.get('new_assets', []))}"
+        )
+        lines.append(
+            f"- Hosts no longer observed: {len(comparison.get('no_longer_observed_assets', []))}"
+        )
+        lines.append(
+            f"- New services observed: {len(comparison.get('new_open_services', []))}"
+        )
+        lines.append(
+            f"- Services no longer observed: {len(comparison.get('no_longer_observed_open_services', []))}"
+        )
+        lines.append(
+            _cell(
+                comparison.get(
+                    "asset_absence_note",
+                    "Missing assets are described as not observed, not removed.",
+                )
+            )
+        )
+        if comparison.get("finding_absence_note"):
+            lines.append(_cell(comparison["finding_absence_note"]))
+    lines.extend(["", "## 6. Open Ports and Services", ""])
+    if open_ports:
+        lines.extend(
+            [
+                "| Host | Port | Protocol | Service | Product | Version |",
+                "| --- | ---: | --- | --- | --- | --- |",
+            ]
+        )
+        for host, port in open_ports:
+            lines.append(
+                "| "
+                + " | ".join(
+                    _cell(value)
+                    for value in (
+                        host.address,
+                        port.number if port.number is not None else "unknown",
+                        port.protocol,
+                        port.service or "unknown",
+                        port.product or "—",
+                        port.version or "—",
+                    )
+                )
+                + " |"
+            )
     else:
-        lines.extend(["## HTTP Inspection Results", "", "No HTTP inspection was requested.", ""])
+        lines.append("No open ports were recorded; this is not evidence that no services exist.")
+    lines.extend(["", "## 7. Web Assessment", ""])
+    if web_items:
+        lines.extend(
+            [
+                "| Endpoint | HTTP status | Content type | Result |",
+                "| --- | ---: | --- | --- |",
+            ]
+        )
+        for item in web_items:
+            lines.append(
+                "| "
+                + " | ".join(
+                    _cell(value)
+                    for value in (
+                        item.get("url") or "endpoint not recorded",
+                        item.get("status_code") or "not received",
+                        item.get("content_type") or "unknown",
+                        item.get("error") or "response received",
+                    )
+                )
+                + " |"
+            )
+    else:
+        web_module = module_by_name.get("web")
+        if web_module:
+            lines.append(
+                f"No endpoint result is available: module status "
+                f"**{_cell(web_module.status)}**"
+                + (f" — {_cell(web_module.error)}" if web_module.error else "")
+                + "."
+            )
+        else:
+            lines.append("Web assessment was not requested.")
+    lines.extend(["", "## 8. DNS Assessment", ""])
     dns = scan.metadata.get("dns")
-    lines.extend(["## DNS Observations", ""])
     if isinstance(dns, dict):
-        lines.append(f"- Hostname: `{_cell(dns.get('hostname', ''))}`")
+        lines.append(f"Query name: `{_cell(dns.get('hostname', 'unknown'))}`")
         records = dns.get("records", [])
         if records:
+            lines.extend(["", "| Type | Value | TTL |", "| --- | --- | ---: |"])
             for record in records:
                 lines.append(
-                    f"- **{_cell(record.get('type', ''))}** "
-                    f"`{_cell(record.get('value', ''))}` "
-                    f"(TTL: {_cell(record.get('ttl') if record.get('ttl') is not None else 'unknown')})"
+                    "| "
+                    + " | ".join(
+                        _cell(value)
+                        for value in (
+                            record.get("type", ""),
+                            record.get("value", ""),
+                            record.get("ttl") if record.get("ttl") is not None else "unknown",
+                        )
+                    )
+                    + " |"
                 )
         else:
-            lines.append("No DNS records were returned.")
+            lines.append("No supported DNS records were returned.")
         for record_type, status in dns.get("query_status", {}).items():
-            lines.append(f"- Query {record_type}: {_cell(status)}")
+            lines.append(f"- { _cell(record_type) }: {_cell(status)}")
         for error in dns.get("errors", []):
-            lines.append(f"- DNS limitation: {_cell(error)}")
+            lines.append(f"- Query limitation: {_cell(error)}")
     else:
-        lines.append("No DNS lookup was requested.")
-    lines.append("")
-    tls = scan.metadata.get("tls")
-    lines.extend(["## TLS Inspection Results", ""])
-    if isinstance(tls, dict):
-        for label, key in (
-            ("Host", "host"),
-            ("Certificate subject", "certificate_subject"),
-            ("Certificate issuer", "certificate_issuer"),
-            ("Subject alternative names", "subject_alt_names"),
-            ("Valid from", "not_before"),
-            ("Valid until", "not_after"),
-            ("Certificate expired", "expired"),
-            ("Hostname matches", "hostname_matches"),
-            ("Certificate verified", "certificate_verified"),
-            ("Certificate chain validated", "chain_validated"),
-            ("Certificate chain length", "chain_certificate_count"),
-            ("Negotiated TLS version", "tls_version"),
-            ("Inspection error", "error"),
-        ):
-            lines.append(f"- {label}: {_cell(tls.get(key) if tls.get(key) is not None else 'unknown')}")
-    else:
-        lines.append("No TLS inspection was requested.")
-    lines.append("")
-    comparison = scan.metadata.get("network_comparison")
-    lines.extend(["## Historical Network Comparison", ""])
-    if isinstance(comparison, dict):
-        for label, key in (
-            ("Newly observed hosts", "new_assets"),
-            ("Hosts no longer observed", "no_longer_observed_assets"),
-            ("Newly observed open services", "new_open_services"),
-            ("Services no longer observed", "no_longer_observed_open_services"),
-            ("Changed host states", "changed_host_states"),
-            ("Changed service metadata", "changed_service_metadata"),
-        ):
+        dns_module = module_by_name.get("dns")
+        if dns_module:
             lines.append(
-                f"- {label}: {_cell(json.dumps(comparison.get(key, []), sort_keys=True))}"
+                f"No forward DNS record data: module status **{_cell(dns_module.status)}**"
+                + (f" — {_cell(dns_module.error)}" if dns_module.error else "")
+                + "."
             )
-        lines.append(_cell(comparison.get("asset_absence_note", "")))
-        lines.append(_cell(comparison.get("service_absence_note", "")))
-    else:
-        lines.append("No prior comparable network assessment was available.")
-    lines.append("")
-    evidence_by_id = {item.id: item for item in scan.evidence}
-    lines.extend(["## Normalized Observations and Evidence", ""])
-    if scan.observations:
-        for observation in scan.observations[:1000]:
-            evidence_details = [
-                f"{item} ({evidence_by_id[item].source}, {evidence_by_id[item].collected_at})"
-                for item in observation.evidence_ids
-                if item in evidence_by_id
-            ]
-            value = json.dumps(observation.value, sort_keys=True, ensure_ascii=True)
-            if len(value) > 500:
-                value = value[:497] + "..."
-            lines.append(
-                f"- `{_cell(observation.kind)}` on `{_cell(observation.asset_id)}` "
-                f"(evidence: {_cell('; '.join(evidence_details) or observation.source)}, "
-                f"confidence: {_cell(observation.confidence)}, "
-                f"observed: {_cell(observation.observed_at)}): "
-                f"`{_cell(value)}`"
-            )
-        if len(scan.observations) > 1000:
-            lines.append(
-                f"- {len(scan.observations) - 1000} additional observations omitted from this report view."
+        else:
+            lines.append("DNS record queries were not requested.")
+    lines.extend(["", "## 9. TLS Assessment", ""])
+    if tls_items:
+        for item in tls_items:
+            lines.extend(
+                [
+                    f"### {_cell(item.get('host') or item.get('endpoint_address') or 'TLS endpoint')}",
+                    "",
+                    f"- Port: {_cell(item.get('port', 'unknown'))}",
+                    f"- Certificate verified: {_cell(item.get('certificate_verified') if item.get('certificate_verified') is not None else 'unknown')}",
+                    f"- Hostname matches: {_cell(item.get('hostname_matches') if item.get('hostname_matches') is not None else 'unknown')}",
+                    f"- Expired: {_cell(item.get('expired') if item.get('expired') is not None else 'unknown')}",
+                    f"- Negotiated TLS: {_cell(item.get('tls_version') or 'not negotiated')}",
+                    f"- Error: {_cell(item.get('error') or 'none')}",
+                    "",
+                ]
             )
     else:
-        lines.append("No normalized observations were recorded.")
-    lines.append("")
-    operational_errors = scan.metadata.get("operational_errors", [])
-    lines.extend(["## Operational Errors and Incomplete Checks", ""])
-    if operational_errors:
-        for item in operational_errors:
+        tls_module = module_by_name.get("tls")
+        if tls_module:
             lines.append(
-                f"- {_cell(item.get('component', 'inspection'))} "
-                f"for `{_cell(item.get('target') or item.get('url') or 'unknown target')}`: "
-                f"{_cell(item.get('error', 'unknown error'))}"
+                f"No TLS endpoint result is available: module status "
+                f"**{_cell(tls_module.status)}**"
+                + (f" — {_cell(tls_module.error)}" if tls_module.error else "")
+                + "."
             )
-    else:
-        lines.append("No operational errors were recorded.")
-    lines.append("")
-    lines.extend(["## Security Findings", ""])
+        else:
+            lines.append("TLS assessment was not requested.")
+    lines.extend(["", "## 10. Security Findings", ""])
     if findings:
-        severity_order = ("critical", "high", "medium", "low", "informational")
-        for severity in severity_order:
-            count = sum(finding.severity.value == severity for finding in findings)
-            lines.append(f"- {severity.title()}: **{count}**")
-        lines.append("")
         for finding in findings:
             lines.extend(
                 [
@@ -236,7 +308,8 @@ def generate_report(
                     f"- Affected asset: `{_cell(finding.affected_asset)}`",
                     f"- Category: {_cell(finding.category)}",
                     f"- Confidence: {_cell(finding.confidence)}",
-                    f"- Evidence: {_cell(finding.evidence)}",
+                    f"- Evidence: {_cell(finding.evidence or 'no evidence text recorded')}",
+                    f"- Evidence IDs: {_cell(', '.join(finding.evidence_ids) or 'not linked')}",
                     f"- Recommendation: {_cell(finding.recommendation)}",
                     "",
                     _cell(finding.description),
@@ -244,118 +317,108 @@ def generate_report(
                 ]
             )
     else:
-        lines.append("No security findings were recorded.\n")
-    lines.extend(
-        [
-            "## Limitations",
-            "",
-            "Results reflect only the supplied scan data and explicitly requested HTTP inspections. Service banners and configuration observations do not establish exploitability.",
-            "",
-            "## Conclusion",
-            "",
-            "This report contains collected reconnaissance observations and any explicitly requested HTTP inspections. "
-            "Missing security headers are informational findings and are not, by themselves, proof of a vulnerability.",
-            "",
-        ]
-    )
-    return "\n".join(lines)
-
-
-def _render_host(host: Host) -> list[str]:
-    title = _cell(host.address)
-    if host.hostnames:
-        title += f" ({_cell(', '.join(host.hostnames))})"
-    lines = [f"### {title}", "", f"**State:** {_cell(host.state)}", ""]
-    if not host.ports:
-        return lines + ["No ports were reported.", ""]
-    lines += [
-        "| Port | Protocol | State | Service | Product | Version | Extra information |",
-        "| ---: | --- | --- | --- | --- | --- | --- |",
-    ]
-    for port in host.ports:
         lines.append(
-            "| "
-            + " | ".join(
-                _cell(value)
-                for value in (
-                    port.number if port.number is not None else "",
-                    port.protocol,
-                    port.state,
-                    port.service,
-                    port.product,
-                    port.version,
-                    port.extra_info,
+            "No findings were recorded. This does not establish that no vulnerabilities exist."
+        )
+    lines.extend(["", "## 11. Module Execution", ""])
+    if scan.module_results:
+        lines.extend(
+            [
+                "| Module | Status | Duration (ms) | Observations | Error |",
+                "| --- | --- | ---: | ---: | --- |",
+            ]
+        )
+        for module in scan.module_results:
+            lines.append(
+                "| "
+                + " | ".join(
+                    _cell(value)
+                    for value in (
+                        module.module,
+                        module.status.upper(),
+                        module.summary.get("duration_ms", "not recorded"),
+                        module.summary.get("observation_count", 0),
+                        module.error or "—",
+                    )
                 )
+                + " |"
             )
-            + " |"
-        )
-    return lines + [""]
-
-
-def _render_http_result(result: HttpInspectionResult) -> list[str]:
-    lines = [f"### {_cell(result.url)}", ""]
-    if result.status_code is not None:
-        lines.append(f"- Status: **{result.status_code}**")
-    if result.content_type:
-        lines.append(f"- Content type: {_cell(result.content_type)}")
-    if result.content_length is not None:
-        lines.append(f"- Declared content length: {_cell(result.content_length)} bytes")
-    lines.append(f"- HTTPS inspected: {'yes' if result.https_inspected else 'no'}")
-    if result.server:
-        lines.append(f"- Server: {_cell(result.server)}")
-    if result.response_time_ms is not None:
-        lines.append(f"- Response time: {_cell(result.response_time_ms)} ms")
-    if result.final_url and result.final_url != result.url:
-        lines.append(f"- Final URL: `{_cell(result.final_url)}`")
-    if result.response_body_truncated:
-        lines.append("- Response body: truncated at the configured inspection limit.")
-    if result.error:
-        lines.append(f"- Error: {_cell(result.error)}")
-    if result.missing_security_headers:
-        lines.append(
-            "- Missing security headers: "
-            + ", ".join(f"`{_cell(header)}`" for header in result.missing_security_headers)
-        )
     else:
-        lines.append("- Missing security headers: none observed")
-    for technology in result.technologies:
-        lines.append(
-            f"- Technology hint: {_cell(technology.get('name', ''))} "
-            f"(confidence: {_cell(technology.get('confidence', 'unknown'))})"
+        lines.append("No module execution statuses were recorded.")
+    lines.extend(["", "## 12. Recommendations", ""])
+    recommendations = list(
+        dict.fromkeys(
+            finding.recommendation for finding in findings if finding.recommendation
         )
-    for metadata_name, metadata in result.page_metadata.items():
-        lines.append(f"- Page {metadata_name}: {_cell(metadata)}")
-    for cookie in result.cookies:
+    )
+    if recommendations:
+        lines.extend(f"- {_cell(item)}" for item in recommendations)
+    else:
         lines.append(
-            "- Cookie attributes only (value and name omitted): "
-            f"Secure={_cell(cookie.get('secure'))}, "
-            f"HttpOnly={_cell(cookie.get('httponly'))}, "
-            f"SameSite={_cell(cookie.get('samesite') or 'not set')}"
+            "No evidence-specific recommendations were generated. Review the observed data "
+            "and validate it against the authorized system's requirements."
         )
-    for redirect in result.redirect_chain:
-        lines.append(
-            f"- Redirect: {_cell(redirect.get('status'))} "
-            f"`{_cell(redirect.get('from', ''))}` → "
-            f"`{_cell(redirect.get('to', ''))}`"
-        )
-    for name, metadata in result.public_metadata.items():
-        lines.append(
-            f"- {name}: status {_cell(metadata.get('status', 'unknown'))}; "
-            f"{_cell(metadata.get('available', 'availability unknown'))}"
-        )
-        for directive in metadata.get("directives", []):
+    lines.extend(["", "## 13. Limitations", ""])
+    lines.append(
+        "Results represent only collected observations. An open port is not by itself a "
+        "vulnerability, and an observation is not automatically a finding."
+    )
+    for module in scan.module_results:
+        if module.status in {"partial", "failed", "skipped", "not_applicable", "unavailable"}:
+            detail = f" — {_cell(module.error)}" if module.error else ""
             lines.append(
-                f"  - {_cell(directive.get('directive', ''))}: "
-                f"`{_cell(directive.get('value', ''))}`"
+                f"- **{_cell(module.module)}: {_cell(module.status)}**{detail}"
             )
-        if "location_count" in metadata:
+    for error in operational_errors:
+        if not error.get("component") and not error.get("error"):
+            continue
+        lines.append(
+            f"- Operational error ({_cell(error.get('component') or 'inspection')}): "
+            f"{_cell(error.get('error') or 'unknown error')}"
+        )
+    lines.extend(["", "## 14. Evidence and Provenance", ""])
+    evidence_by_id = {item.id: item for item in scan.evidence}
+    if scan.observations:
+        lines.extend(
+            [
+                "| Observation | Asset | Source | Evidence references | Observed at |",
+                "| --- | --- | --- | --- | --- |",
+            ]
+        )
+        for observation in scan.observations[:500]:
+            refs = [
+                f"{identifier} ({evidence_by_id[identifier].source})"
+                for identifier in observation.evidence_ids
+                if identifier in evidence_by_id
+            ]
             lines.append(
-                f"  - Sitemap locations observed: {_cell(metadata['location_count'])}"
+                "| "
+                + " | ".join(
+                    _cell(value)
+                    for value in (
+                        observation.kind,
+                        observation.asset_id,
+                        observation.source,
+                        ", ".join(refs) or "no evidence reference",
+                        observation.observed_at,
+                    )
+                )
+                + " |"
             )
-        if metadata.get("error"):
-            lines.append(f"  - Inspection error: {_cell(metadata['error'])}")
+        if len(scan.observations) > 500:
+            lines.append(
+                f"{len(scan.observations) - 500} additional observations omitted from this report view."
+            )
+    else:
+        lines.append("No normalized observations were recorded.")
+    if scan.evidence:
+        lines.append("")
+        lines.append(f"Evidence records retained: **{len(scan.evidence)}**.")
+    else:
+        lines.append("")
+        lines.append("No evidence records were retained.")
     lines.append("")
-    return lines
+    return "\n".join(lines)
 
 
 def write_report(

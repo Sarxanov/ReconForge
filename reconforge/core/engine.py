@@ -89,7 +89,11 @@ class CoreEngine:
     def _complete_result(result: ScanResult) -> None:
         if not result.start_time:
             result.start_time = datetime.now(timezone.utc).isoformat()
-        result.end_time = datetime.now(timezone.utc).isoformat()
+        imported_without_end = (
+            result.scan_type in {"import", "nmap-import"} and not result.end_time
+        )
+        if not result.end_time:
+            result.end_time = datetime.now(timezone.utc).isoformat()
         if not result.assets:
             result.assets = [
                 Asset(
@@ -103,12 +107,40 @@ class CoreEngine:
                 for host in result.hosts
                 if host.address != "unknown"
             ]
+        result.assets[:] = list({asset.id: asset for asset in result.assets}.values())
         for asset in result.assets:
             if not asset.first_seen:
                 asset.first_seen = result.start_time
             asset.last_seen = result.end_time
+        if imported_without_end:
+            result.metadata["duration_ms"] = None
+        else:
+            try:
+                started = datetime.fromisoformat(result.start_time)
+                ended = datetime.fromisoformat(result.end_time)
+                result.metadata["duration_ms"] = round(
+                    max(0.0, (ended - started).total_seconds() * 1000), 2
+                )
+            except ValueError:
+                result.metadata["duration_ms"] = None
         known_findings = {finding.id for finding in result.findings}
         for finding in analyze_service_exposure(result.hosts):
             if finding.id not in known_findings:
+                marker = finding.evidence.split(":", 1)[0]
+                matching = [
+                    observation
+                    for observation in result.observations
+                    if observation.asset_id == finding.affected_asset
+                    and observation.kind == "network.port"
+                    and marker
+                    == f"{observation.value.get('protocol')}/{observation.value.get('number')}"
+                ]
+                finding.evidence_ids = list(
+                    dict.fromkeys(
+                        evidence_id
+                        for observation in matching
+                        for evidence_id in observation.evidence_ids
+                    )
+                )
                 result.findings.append(finding)
                 known_findings.add(finding.id)

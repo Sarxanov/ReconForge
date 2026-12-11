@@ -22,6 +22,7 @@ def test_parses_multiple_hosts_and_services():
     assert all(item.evidence_ids for item in result.observations)
     assert result.module_results[0].module == "nmap.xml.parse"
     assert result.module_results[0].status == "completed"
+    assert result.module_results[0].summary["observation_count"] == len(result.observations)
 
 
 def test_missing_attributes_are_safe(tmp_path):

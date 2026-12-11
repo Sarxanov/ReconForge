@@ -5,10 +5,10 @@ ReconForge is a Python 3.10+ CLI. Runtime dependencies are intentionally small;
 
 ## Layers
 
-- `cli.py` owns argparse parsing, confirmations, user output, and exit codes.
+- `cli.py` owns argparse parsing, mandatory scope validation, Rich/plain terminal output, and exit codes.
 - `config.py` retains legacy general settings and validates legacy scope configuration; the positional workflow builds a per-run `ScopeManager` for exactly one target.
 - `core/engine.py` coordinates built-in modules, XML imports, asset completion, and persistence. It contains no scanner implementation.
-- `core/orchestrator.py` runs selected modules independently for a single per-execution scope, normalizes available results, records explicit unavailable/failure statuses, persists history, and attempts all report formats.
+- `core/orchestrator.py` validates one canonical target, runs selected modules independently, supplies validated network observations to dependent Web/TLS checks, records explicit module statuses, persists history, and generates Markdown/JSON reports.
 - `core/models.py` defines shared dataclasses for assets, hosts, ports, services, observations, evidence, relationships, module results, findings, and scan results, with JSON conversion.
 - `core/registry.py` registers trusted built-in modules explicitly. It never searches the filesystem for executable plugins.
 - `integrations/nmap.py` runs a fixed Nmap argument profile as a list, captures exit status and bounded stderr/XML evidence, enforces a total timeout, and reports execution and XML-parse status separately.
@@ -22,15 +22,23 @@ ReconForge is a Python 3.10+ CLI. Runtime dependencies are intentionally small;
 ## Data flow
 
 The CLI accepts positional IP/hostname targets, plus HTTP(S) URL targets for
-web/TLS only. Each run requires operator confirmation and constructs a
-target-specific `ScopeManager`; active hostnames become immutable
+web/TLS only. Each run constructs a target-specific `ScopeManager`; active hostnames become immutable
 `ResolvedTarget` records, and HTTP/TLS connect to pinned numeric addresses.
 Web metadata requests are limited to the same origin and every redirect is
 checked. DNS record results are observations only and do not widen active scope.
-The orchestrator merges evidence-backed normalized results, compares successful
-network inventory with prior matching history, persists one assessment, and
-attempts Markdown, HTML, and JSON output. Existing version 1 history, assets,
+For bare targets, selected Web/TLS checks use bounded defaults unless a selected
+network scan supplies validated open-service observations; those observations
+select exact schemes and ports. The orchestrator merges evidence-backed
+normalized results, compares successful network inventory with prior matching
+history, persists one assessment, and generates Markdown and JSON. HTML remains
+an explicit export format. Existing version 1 history, assets,
 findings, and report references are retained by the version 2 migration.
+
+Module states are `completed` (applicable checks succeeded), `partial` (some
+applicable work failed or was incomplete), `failed` (the requested operation
+could not run), `skipped` (intentionally not run), `not_applicable` (the module
+does not apply to the target), and `unavailable` (not implemented or not
+provided). A module failure does not stop independent selected modules.
 
 ## Extension boundary
 

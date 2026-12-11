@@ -59,6 +59,10 @@ def parse_nmap_xml(input_path: str | Path) -> ScanResult:
 
 def parse_nmap_xml_content(content: str, source: str = "<nmap output>") -> ScanResult:
     """Parse Nmap XML text returned by the scanner integration."""
+    if len(content.encode("utf-8", errors="replace")) > MAX_NMAP_XML_BYTES:
+        raise NmapParseError(
+            f"Nmap XML content exceeds the {MAX_NMAP_XML_BYTES}-byte limit"
+        )
     try:
         root = ET.fromstring(content)
     except ET.ParseError as exc:
@@ -207,6 +211,7 @@ def parse_nmap_element(root: ET.Element, source: str) -> ScanResult:
             summary={
                 "hosts": len(result.hosts),
                 "ports": sum(len(host.ports) for host in result.hosts),
+                "observation_count": len(result.observations),
             },
         )
     )

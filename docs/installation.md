@@ -11,9 +11,9 @@ python -m pip install --upgrade pip
 pip install -e ".[test]"
 ```
 
-The package installs `dnspython` for DNS record queries. `pip install -e
-"[test]"` also installs pytest; `python -m pip install -e .` is sufficient for
-runtime use.
+The package installs `dnspython` for DNS record queries and Rich for terminal
+presentation. `pip install -e "[test]"` also installs pytest;
+`python -m pip install -e .` is sufficient for runtime use.
 
 ## Nmap (optional)
 
