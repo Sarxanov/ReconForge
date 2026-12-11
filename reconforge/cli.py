@@ -49,7 +49,7 @@ from .storage.database import Database
 def build_maintenance_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="reconforge",
-        description="ReconForge 3.0.1 — authorized reconnaissance and assessment",
+        description="ReconForge 3.1.0 — authorized reconnaissance and assessment",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--config", help="Configuration file (default: ~/.config/reconforge/config.ini).")
@@ -59,7 +59,8 @@ def build_maintenance_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command")
 
     commands.add_parser("doctor", help="Check configuration and optional tool availability.")
-    commands.add_parser("modules", help="List trusted built-in modules and their status.")
+    modules = commands.add_parser("modules", help="List trusted built-in modules and their status.")
+    modules.add_argument("--info", metavar="MODULE", help="Show metadata for one short module name.")
 
     scan = commands.add_parser("scan", help="Run a scoped Nmap service scan.")
     scan.add_argument("target", help="One target that must already be authorized in legacy scope.")
@@ -113,7 +114,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the positional-target module selection CLI."""
     parser = argparse.ArgumentParser(
         prog="reconforge",
-        description="ReconForge 3.0.1 — One command. Multiple intelligence engines.",
+        description="ReconForge 3.1.0 — One command. Multiple intelligence engines.",
         epilog=(
             "Examples: reconforge -A lab.example.test; "
             "reconforge -scan -web 192.0.2.10"
@@ -148,6 +149,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable diagnostic logging.")
     parser.add_argument("--no-color", action="store_true", help="Disable terminal colors.")
+    parser.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="Default additional module dependency requests to denied.",
+    )
+    parser.add_argument(
+        "--approve-dependencies",
+        action="store_true",
+        help="Explicitly approve suggested additional modules for this assessment.",
+    )
     return parser
 
 
@@ -217,7 +228,33 @@ def _run_maintenance(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "modules":
-        for entry in built_in_registry(config).entries():
+        registry = built_in_registry(config)
+        if getattr(args, "info", None):
+            short = args.info.lower()
+            aliases = {
+                "scan": "network.scan",
+                "web": "web.inspect",
+                "dns": "web.dns",
+                "tls": "web.tls",
+                "osint": "osint.public",
+                "vuln": "vuln.intelligence",
+                "map": "map.graph",
+            }
+            entry = registry.get(aliases.get(short, short))
+            metadata = entry.metadata
+            emit(f"Name: {short}")
+            emit(f"Implementation: {metadata.name}")
+            emit(f"Version: {metadata.version}")
+            emit(f"Description: {metadata.description}")
+            emit(f"Dependencies: {', '.join(metadata.dependencies) or 'none'}")
+            emit(f"Supported targets: {', '.join(metadata.supported_targets)}")
+            emit(f"Required inputs: {', '.join(metadata.required_inputs) or 'none'}")
+            emit(f"Provided outputs: {', '.join(metadata.provided_outputs) or 'none'}")
+            emit(f"Execution mode: {metadata.execution_mode}")
+            emit(f"Default timeout: {metadata.default_timeout}s")
+            emit(f"Enabled: {str(entry.enabled).lower()}")
+            return 0
+        for entry in registry.entries():
             module = entry.module
             emit(
                 f"{module.name:<18} {module.category:<10} "
@@ -556,10 +593,25 @@ def _run_assessment(args: argparse.Namespace) -> int:
         return _handle_exception(exc, args.verbose)
     try:
         output_directory, database_path = _assessment_paths(args)
+        dependency_approver = None
+        if getattr(args, "approve_dependencies", False):
+            dependency_approver = lambda _request: True
+        elif (
+            not getattr(args, "non_interactive", False)
+            and sys.stdin.isatty()
+        ):
+            def dependency_approver(request):
+                print(
+                    f"[DEPENDENCY] {request.requesting_module} requires {request.required_module}: "
+                    f"{request.reason}",
+                    file=sys.stderr,
+                )
+                return input("Allow additional module execution? [y/N]: ").strip().lower() in {"y", "yes"}
         orchestrator = AssessmentOrchestrator(
             Database(database_path),
             output_directory,
             timeout=args.timeout,
+            dependency_approver=dependency_approver,
         )
         if not getattr(args, "quiet", False) and sys.stderr.isatty():
             progress_console = Console(

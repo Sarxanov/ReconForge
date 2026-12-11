@@ -48,7 +48,8 @@ def test_all_formats_include_common_result_and_html_escapes_untrusted_data(tmp_p
     encoded = generate_json_report(scan)
     assert "Open services: **1**" in markdown
     assert "| offline.import | PARTIAL |" in markdown
-    assert "<script>" not in html
+    assert "<script>alert(1)</script>" not in html
+    assert "&lt;img src=x onerror=alert(1)&gt;" in html
     assert "&lt;script&gt;" in html
     assert "Module execution summary" in html
     assert "&lt;script&gt;incomplete&lt;/script&gt;" in html

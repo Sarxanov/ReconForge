@@ -1,4 +1,4 @@
-# ReconForge 3.0.1
+# ReconForge 3.1.0
 
 **THE PENTESTER'S SWISS ARMY KNIFE**
 
@@ -21,7 +21,7 @@ ReconForge is an assessment aid, not an exploitation framework. It does not impl
 - Automatically generate Markdown and JSON reports; HTML remains available only through explicit report export.
 - Present assessment results with Rich tables and a dark-violet accent; piped output stays plain.
 - Load only built-in modules registered in code; arbitrary plugin files are never auto-executed.
-- OSINT, vulnerability-provider, and graph-visualization modules are explicitly reported as unavailable until implemented.
+- OSINT provides passive built-in public-source observations; VULN conservatively enriches normalized technology versions through public NVD intelligence; MAP builds the normalized asset graph.
 - Target-specific authorization is per run and is never loaded from target lists in configuration.
 
 ## Architecture
@@ -93,6 +93,11 @@ reconforge -web http://127.0.0.1/
 reconforge -tls https://localhost
 reconforge -dns -web lab.example.test
 reconforge -scan -web 192.0.2.10
+reconforge -dns -osint -tls -map lab.example.test
+reconforge -web -tls -vuln lab.example.test
+reconforge --non-interactive -vuln lab.example.test
+reconforge modules
+reconforge modules --info web
 ```
 
 `-A` takes precedence over individual module flags. A target is required when
@@ -106,9 +111,11 @@ output paths; `--no-color` disables terminal color.
 HTTP(S) URL targets are accepted only for `-web` and `-tls`; URLs cannot widen
 the target scope for DNS or network scans.
 
-Implemented modules: `-scan`, `-web`, `-dns`, and `-tls`. The `-osint`, `-vuln`,
-and `-map` modules report `unavailable` until actual providers/engines are
-implemented. A module error does not prevent independent selected modules.
+Built-in modules: `-scan`, `-web`, `-dns`, `-tls`, `-osint`, `-vuln`, and
+`-map`. A module failure is isolated from independent modules. Selecting
+`-vuln` without `-web` requests approval for WEB when technology evidence is
+missing. Use `--approve-dependencies` to approve it explicitly or
+`--non-interactive` to deny all additional modules safely.
 
 Offline Nmap XML import and history maintenance remain available through
 `reconforge analyze --input scan.xml`, `history`, `assets`, `compare`, and

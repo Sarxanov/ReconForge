@@ -130,7 +130,13 @@ def test_same_asset_repeated_assessment_is_not_reported_as_new():
 def test_registry_only_runs_registered_enabled_modules():
     registry = built_in_registry()
     assert {entry.module.name for entry in registry.entries()} == {
-        "network.scan", "web.inspect", "web.dns", "web.tls"
+    "network.scan",
+    "web.inspect",
+    "web.dns",
+    "web.tls",
+    "osint.public",
+    "vuln.intelligence",
+    "map.graph",
     }
     with pytest.raises(KeyError):
         registry.get("untrusted.plugin")

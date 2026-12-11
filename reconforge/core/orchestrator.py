@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 from ipaddress import ip_network
@@ -27,12 +28,17 @@ from .models import (
 )
 from .registry import ModuleRegistry, built_in_registry
 from .scope import ResolvedTarget, ScopeManager, normalize_target
+from .dependencies import DependencyResolver
+from .correlation import CorrelationEngine
 from ..http_inspector import HttpInspectionResult
 from ..integrations.nmap import NmapError, NmapUnavailableError
 from ..modules.analysis.comparison import compare_scans
 from ..modules.security.checks import attach_http_evidence
 from ..modules.web.dns import DNSInspectionResult, DNSRecord
 from ..modules.web.tls import TLSInspectionResult
+from ..modules.osint.module import OSINTInspectionResult
+from ..modules.vuln.module import VULNInspectionResult
+from ..modules.map.module import MAPInspectionResult
 from ..reporter import generate_report, write_report
 from ..reporting.json_report import generate_json_report
 from ..storage.database import Database
@@ -45,6 +51,9 @@ MODULE_ENTRY_NAMES = {
     "web": "web.inspect",
     "dns": "web.dns",
     "tls": "web.tls",
+    "osint": "osint.public",
+    "vuln": "vuln.intelligence",
+    "map": "map.graph",
 }
 
 
@@ -95,6 +104,7 @@ class AssessmentOrchestrator:
         *,
         registry: ModuleRegistry | None = None,
         timeout: float = 10.0,
+        dependency_approver=None,
     ) -> None:
         if not math.isfinite(timeout) or timeout <= 0 or timeout > 3600:
             raise ValueError(
@@ -104,6 +114,10 @@ class AssessmentOrchestrator:
         self.output_directory = Path(output_directory)
         self.registry = registry or built_in_registry()
         self.timeout = timeout
+        self.dependency_resolver = DependencyResolver(
+            self.registry,
+            approver=dependency_approver,
+        )
 
     def run(
         self,
@@ -133,6 +147,78 @@ class AssessmentOrchestrator:
             targets=[assessment_target],
             start_time=started,
         )
+        approved_modules, dependency_decisions = self.dependency_resolver.resolve(
+            selected,
+            assessment.observations,
+        )
+        assessment.metadata["selected_modules"] = list(selected)
+        assessment.metadata["approved_dependency_modules"] = list(approved_modules)
+        assessment.metadata["denied_dependencies"] = [
+            {
+                "requesting_module": decision.request.requesting_module,
+                "required_module": decision.request.required_module,
+                "reason": decision.request.reason,
+                "approved": decision.approved,
+            }
+            for decision in dependency_decisions
+            if not decision.approved
+        ]
+        if dependency_decisions:
+            denied_names = sorted(
+                {
+                    decision.request.required_module
+                    for decision in dependency_decisions
+                    if not decision.approved
+                }
+            )
+            for denied_name in denied_names:
+                request = next(
+                    decision.request
+                    for decision in dependency_decisions
+                    if decision.request.required_module == denied_name
+                    and not decision.approved
+                )
+                assessment.module_results.append(
+                    ModuleResult(
+                        module=denied_name,
+                        status="denied",
+                        started_at=_now(),
+                        ended_at=_now(),
+                        error=f"Dependency denied: {request.reason}",
+                    )
+                )
+
+        executor = ThreadPoolExecutor(
+            max_workers=min(4, max(1, len(selected)))
+        )
+        independent_futures = {}
+        for module in ("scan", "dns", "osint"):
+            if module not in selected:
+                continue
+            if module == "dns" and identity.is_ip:
+                continue
+            try:
+                entry = self.registry.get(MODULE_ENTRY_NAMES[module])
+            except KeyError:
+                continue
+            if not entry.enabled:
+                continue
+            independent_futures[module] = executor.submit(
+                self._run_module,
+                module,
+                entry.module,
+                canonical_target,
+                scope,
+                None,
+                assessment=assessment,
+            )
+        if approved_modules:
+            selected = tuple(
+                dict.fromkeys(
+                    [*selected, *approved_modules]
+                )
+            )
+            selected = tuple(sorted(selected, key=MODULES.index))
 
         for module in selected:
             module_started = _now()
@@ -206,9 +292,19 @@ class AssessmentOrchestrator:
                     )
                     continue
             try:
-                payload = self._run_module(
-                    module, entry.module, canonical_target, scope, endpoints
-                )
+                if module in independent_futures:
+                    payload = independent_futures[module].result(
+                        timeout=max(1.0, min(self.timeout, 3600.0))
+                    )
+                else:
+                    payload = self._run_module(
+                        module,
+                        entry.module,
+                        canonical_target,
+                        scope,
+                        endpoints,
+                        assessment=assessment,
+                    )
                 normalized = self._normalize_payload(
                     module, payload, assessment_target, assessment.scan_id
                 )
@@ -319,6 +415,7 @@ class AssessmentOrchestrator:
                     )
                 )
 
+        executor.shutdown(wait=True)
         for module_result in assessment.module_results:
             module_result.summary.setdefault(
                 "duration_ms",
@@ -353,6 +450,8 @@ class AssessmentOrchestrator:
             assessment.start_time, assessment.end_time
         )
         self._stamp_assets(assessment)
+        correlated = CorrelationEngine().correlate(assessment)
+        assessment.relationships.extend(correlated)
         if scan_result and scan_result.status in {"completed", "partial"}:
             self._add_network_history(assessment)
         report_status = self._generate_reports(assessment)
@@ -432,7 +531,16 @@ class AssessmentOrchestrator:
             return [f"https://{host}/"], "", ""
         return [f"http://{host}/", f"https://{host}/"], "", ""
 
-    def _run_module(self, name, module, target, scope, endpoints=None):
+    def _run_module(
+        self,
+        name,
+        module,
+        target,
+        scope,
+        endpoints=None,
+        *,
+        assessment=None,
+    ):
         if name == "scan":
             resolved = scope.resolve_target(target)
             scope.validate_resolved(resolved)
@@ -479,6 +587,26 @@ class AssessmentOrchestrator:
                 for endpoint in requested_endpoints[MAX_ENDPOINTS_PER_MODULE:]
             )
             return EndpointBatch(name, outcomes)
+        if name == "osint":
+            return module.run(
+                target,
+                scope,
+                confirmed=True,
+                timeout=max(1.0, min(self.timeout, 60.0)),
+            )
+        if name == "vuln":
+            technologies = [
+                item.value
+                for item in (assessment.observations if assessment else [])
+                if item.kind == "web.technology_hint"
+            ]
+            return module.run(
+                target,
+                technologies=technologies,
+                timeout=max(1.0, min(self.timeout, 60.0)),
+            )
+        if name == "map":
+            return module.run(assessment or ScanResult(targets=[target]))
         raise ValueError(f"Unknown module: {name}")
 
     def _normalize_payload(self, name, payload, target, assessment_id):
@@ -740,6 +868,107 @@ class AssessmentOrchestrator:
                         evidence_ids=[evidence_id],
                     )
                 )
+            return result
+        if name == "osint" and isinstance(payload, OSINTInspectionResult):
+            result = ScanResult(scan_type="osint", targets=[target])
+            result.metadata["osint"] = {
+                "target": payload.target,
+                "status": payload.status,
+                "providers": [
+                    {
+                        "provider": provider.provider,
+                        "status": provider.status,
+                        "errors": provider.errors,
+                        "observation_count": len(provider.observations),
+                    }
+                    for provider in payload.providers
+                ],
+            }
+            asset_id = f"target:{payload.target}"
+            result.assets.append(
+                Asset(
+                    id=asset_id,
+                    address=payload.target,
+                    hostname=payload.target,
+                    asset_type="domain" if "." in payload.target and ":" not in payload.target else "ip",
+                )
+            )
+            for provider in payload.providers:
+                for observation in provider.observations:
+                    self._add_observation(
+                        result,
+                        assessment_id,
+                        name,
+                        asset_id,
+                        str(observation.get("kind", "osint.observation")),
+                        dict(observation.get("value", {})),
+                    )
+            return result
+        if name == "vuln" and isinstance(payload, VULNInspectionResult):
+            result = ScanResult(scan_type="vuln", targets=[target])
+            result.metadata["vuln"] = {
+                "provider_status": payload.provider_status,
+                "status": payload.status,
+                "error": payload.error,
+                "match_count": len(payload.matches),
+            }
+            asset_id = f"target:{target}"
+            result.assets.append(
+                Asset(
+                    id=asset_id,
+                    address=target,
+                    hostname=target,
+                    asset_type="domain" if "." in target and ":" not in target else "ip",
+                )
+            )
+            for match in payload.matches:
+                evidence_id, _ = self._add_observation(
+                    result,
+                    assessment_id,
+                    name,
+                    asset_id,
+                    "vuln.cve_match",
+                    {
+                        "cve": match.cve,
+                        "technology": match.technology,
+                        "detected_version": match.detected_version,
+                        "severity": match.severity,
+                        "confidence": match.confidence,
+                        "verification_status": match.verification_status,
+                        "source": match.source,
+                    },
+                )
+                result.findings.append(
+                    Finding(
+                        id=f"finding-{hashlib.sha256((match.cve + target).encode()).hexdigest()[:20]}",
+                        title=f"{match.cve} potential version match",
+                        description=(
+                            f"Public intelligence correlates {match.technology} "
+                            f"{match.detected_version} with {match.cve}. "
+                            "This is not confirmed target vulnerability."
+                        ),
+                        severity=(
+                            Severity(match.severity)
+                            if match.severity in {"low", "medium", "high", "critical"}
+                            else Severity.INFORMATIONAL
+                        ),
+                        category="vulnerability_intelligence",
+                        affected_asset=asset_id,
+                        evidence=f"{match.technology} {match.detected_version}; {match.source}",
+                        recommendation="Verify the installed version and whether the affected configuration is present before remediation.",
+                        confidence=match.confidence,
+                        references=[match.source, *match.references],
+                        evidence_ids=[evidence_id],
+                    )
+                )
+            return result
+        if name == "map" and isinstance(payload, MAPInspectionResult):
+            result = ScanResult(scan_type="map", targets=[target])
+            result.metadata["asset_graph"] = {
+                "nodes": payload.graph.nodes,
+                "relationships": payload.graph.relationships,
+            }
+            result.status = payload.status
             return result
         raise TypeError(f"Module {name} returned unsupported data: {type(payload).__name__}")
 

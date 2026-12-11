@@ -14,14 +14,15 @@ reconforge -web http://127.0.0.1/
 reconforge -tls https://localhost
 reconforge -dns -web lab.example.test
 reconforge -scan -web 192.0.2.10
+reconforge -dns -osint -tls -map lab.example.test
+reconforge -web -tls -vuln lab.example.test
 ```
 
-`-A` selects every known module and takes precedence over other flags. Each
-selected module reports `completed`, `partial`, `failed`, `skipped`,
-`not_applicable`, or `unavailable`; failures do not stop independent modules. The current implemented
-modules are network scan, advanced web inspection, DNS record intelligence
-(A/AAAA/CNAME/MX/NS/TXT/SOA), and verified TLS inspection. OSINT, vulnerability
-intelligence, and visualization are reported as unavailable until implemented.
+`-A` selects every known module and takes precedence over other flags. Each selected module reports `completed`, `partial`, `failed`, `skipped`,
+`not_applicable`, `unavailable`, `awaiting_approval`, or `denied`; failures do
+not stop independent modules. The built-in modules are network scan, web
+inspection, DNS record intelligence (A/AAAA/CNAME/MX/NS/TXT/SOA), verified TLS,
+passive OSINT, conservative VULN enrichment, and MAP graph analysis.
 HTTP(S) URLs are restricted to `-web`/`-tls`; network scans and DNS require a
 hostname or IP target.
 
@@ -40,6 +41,21 @@ HTTPS endpoints, while bare TLS targets use the HTTPS default. Explicit URL
 scheme, port, path, and query are preserved during inspection, but query values
 are omitted from persisted report targets. Use `--no-color` to disable Rich
 styling; piped output is plain text.
+
+## ASK dependency behavior
+
+Selecting `-vuln` without `-web` requests approval before WEB executes. A TTY
+prompt asks separately and defaults to denial. Use
+`--approve-dependencies` to approve suggested modules explicitly, or
+`--non-interactive` to deny them safely in automation. A denied dependency does
+not stop VULN or unrelated modules and is recorded in the assessment report.
+
+```bash
+reconforge -vuln lab.example.test --approve-dependencies
+reconforge -vuln lab.example.test --non-interactive
+reconforge modules
+reconforge modules --info vuln
+```
 
 Reports are automatically generated in Markdown and JSON under `reports/`.
 HTML is available only through explicit `report --format html` or

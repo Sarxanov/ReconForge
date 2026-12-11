@@ -100,7 +100,7 @@ def generate_report(
         "",
         "| Field | Value |",
         "| --- | --- |",
-        f"| Product | ReconForge 3.0.1 |",
+        f"| Product | ReconForge 3.1.0 |",
         f"| Assessment ID | `{_cell(scan.scan_id)}` |",
         f"| Type | {_cell(scan.scan_type)} |",
         f"| Status | {_cell(scan.status)} |",

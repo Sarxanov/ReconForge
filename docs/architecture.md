@@ -15,7 +15,8 @@ ReconForge is a Python 3.10+ CLI. Runtime dependencies are intentionally small;
 - `modules/` contains network, web, security-check, and comparison behavior.
 - `modules/web/dns.py` performs bounded, non-recursive queries for common record types; `ScopeManager` remains the active-connection address pinning boundary.
 - `modules/web/tls.py` uses verified platform trust and hostname checking, recording SANs and chain-validation status where the Python runtime exposes it.
-- `core/registry.py` explicitly registers only implemented network, web, DNS, and TLS adapters. OSINT, vulnerability intelligence, and visualization are reported unavailable.
+- `core/registry.py` registers implemented network, web, DNS, TLS, OSINT,
+  vulnerability intelligence, and MAP adapters explicitly.
 - `storage/database.py` migrates the existing version 1 schema non-destructively and stores full scan snapshots alongside normalized observations, evidence links, relationships, module results, assets, findings, and report metadata.
 - `reporting/` renders JSON and HTML; `reporter.py` retains the compatible Markdown API.
 
@@ -43,3 +44,22 @@ provided). A module failure does not stop independent selected modules.
 ## Extension boundary
 
 New built-ins must expose the common module metadata and `run` interface, accept the central scope for active behavior, and return shared models. Registration must be explicit in `built_in_registry`. There is intentionally no directory-based or implicit third-party plugin execution.
+
+## ReconForge 3.1 components
+
+- `core/registry.py` provides deterministic static registration, module metadata,
+  dependency declarations, availability checks, missing-dependency checks, and
+  circular-dependency validation.
+- `core/dependencies.py` implements the ASK policy. An additional module is
+  never selected without approval; non-interactive sessions deny it and retain
+  the original module selection separately.
+- `core/correlation.py` creates only evidence-supported relationships such as
+  DNS `resolves_to`, certificate `uses_certificate`, and asset graph links.
+- `modules/osint/` provides passive provider adapters with status and provenance.
+- `modules/vuln/` provides conservative public CVE/NVD enrichment. Version
+  matches remain potential and not_confirmed; it never exploits or verifies
+  vulnerabilities by intrusive activity.
+- `modules/map/` builds normalized graph nodes and relationships for JSON and
+  interactive HTML report rendering.
+- The execution layer uses bounded independent-module futures and runs
+  evidence-dependent VULN/MAP work after collected observations are available.

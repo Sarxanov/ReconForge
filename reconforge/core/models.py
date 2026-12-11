@@ -89,6 +89,13 @@ class Evidence:
     collected_at: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
+    evidence_type: str = "observation"
+    engine: str = ""
+    target: str = ""
+    collection_method: str = ""
+    confidence: str = "observed"
+    provenance: dict[str, Any] = field(default_factory=dict)
+    integrity_hash: str = ""
 
     def __post_init__(self) -> None:
         if not self.id.strip() or not self.source.strip():
@@ -125,6 +132,8 @@ class Relationship:
     relationship_type: str
     evidence_ids: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    source_module: str = ""
+    confidence: str = "observed"
 
     def __post_init__(self) -> None:
         if not all(
@@ -160,6 +169,8 @@ class ModuleResult:
             "skipped",
             "not_applicable",
             "unavailable",
+            "awaiting_approval",
+            "denied",
         }:
             raise ValueError(f"Unsupported module result status: {self.status}")
 
@@ -197,6 +208,8 @@ class Finding:
     )
     references: list[str] = field(default_factory=list)
     evidence_ids: list[str] = field(default_factory=list)
+    verification_status: str = "not_verified"
+    evidence_quality: str = "observed"
 
 
 @dataclass
