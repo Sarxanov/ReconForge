@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import configparser
 from dataclasses import asdict
 import hashlib
 import json
 import logging
+import math
 from pathlib import Path
 import sqlite3
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from . import __version__
 from .config import Config
@@ -18,6 +20,8 @@ from .core.engine import CoreEngine
 from .core.exceptions import ConfigurationError, ScopeError
 from .core.models import Asset, Finding, ScanResult, Severity
 from .core.registry import built_in_registry
+from .core.orchestrator import AssessmentOrchestrator, MODULES
+from .core.scope import ScopeManager
 from .http_inspector import HttpInspectionError, HttpInspectionResult, inspect_http_url
 from .integrations.nmap import NmapError, NmapIntegration
 from .modules.analysis.comparison import compare_scans
@@ -29,10 +33,10 @@ from .reporting.json_report import generate_json_report
 from .storage.database import Database
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_maintenance_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="reconforge",
-        description="ReconForge 2.1 — THE PENTESTER'S SWISS ARMY KNIFE",
+        description="ReconForge 3.0 — THE PENTESTER'S SWISS ARMY KNIFE",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--config", help="Configuration file (default: ~/.config/reconforge/config.ini).")
@@ -43,11 +47,8 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("doctor", help="Check configuration and optional tool availability.")
     commands.add_parser("modules", help="List trusted built-in modules and their status.")
 
-    scope = commands.add_parser("scope", help="Show configured scope or validate a target.")
-    scope.add_argument("--target", action="append", help="Target to validate; may be supplied more than once.")
-
     scan = commands.add_parser("scan", help="Run a confirmed, scoped Nmap service scan.")
-    scan.add_argument("--target", action="append", help="Configured in-scope target; defaults to all configured targets.")
+    scan.add_argument("target", help="One target that must already be authorized in legacy scope.")
     scan.add_argument("--timeout", type=float, default=600.0, help="Nmap timeout (maximum 3600 seconds).")
     scan.add_argument("--yes", action="store_true", help="Confirm the displayed authorized targets.")
 
@@ -98,8 +99,54 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def build_parser() -> argparse.ArgumentParser:
+    """Build the positional-target module selection CLI."""
+    parser = argparse.ArgumentParser(
+        prog="reconforge",
+        description="ReconForge 3.0 — One command. Multiple intelligence engines.",
+        epilog=(
+            "Examples: reconforge -A lab.example.test; "
+            "reconforge -scan -web 192.0.2.10"
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "--config",
+        help="Optional general-preferences INI file; target entries are ignored.",
+    )
+    parser.add_argument("-A", action="store_true", help="Run all registered and requested modules.")
+    for module, description in (
+        ("scan", "Run conservative Nmap service inventory."),
+        ("web", "Inspect one HTTP(S) endpoint."),
+        ("dns", "Query A/AAAA/CNAME/MX/NS/TXT/SOA records for the target."),
+        ("tls", "Inspect one verified HTTPS certificate."),
+        ("osint", "Run passive public-information providers."),
+        ("vuln", "Match collected service metadata to vulnerability intelligence."),
+        ("map", "Generate a visualization from collected asset data."),
+    ):
+        parser.add_argument(f"-{module}", action="store_true", help=description)
+    parser.add_argument(
+        "target",
+        nargs="?",
+        help="One IPv4/IPv6 address or hostname; HTTP(S) URLs are web/TLS-only.",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm that you are authorized to assess the displayed target.",
+    )
+    parser.add_argument("--timeout", type=float, default=30.0, help="Per-module timeout in seconds.")
+    parser.add_argument("--output-dir", help="Assessment report directory.")
+    parser.add_argument(
+        "--database",
+        help="SQLite assessment history path.",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true", help="Enable diagnostic logging.")
+    return parser
+
+
 def _confirm(targets: list[str], yes: bool) -> bool:
-    print("Authorized targets for this operation:")
+    print("Target(s) for this operation — confirm you are authorized to assess them:")
     for target in targets:
         print(f"  - {target}")
     if yes:
@@ -135,9 +182,9 @@ def _write_assessment_report(
     )
 
 
-def _run(args: argparse.Namespace) -> int:
+def _run_maintenance(args: argparse.Namespace) -> int:
     if args.command is None:
-        build_parser().print_help()
+        build_maintenance_parser().print_help()
         return 0
 
     def emit(*values, **kwargs) -> None:
@@ -186,19 +233,6 @@ def _run(args: argparse.Namespace) -> int:
             )
         return 0
 
-    if args.command == "scope":
-        emit("Configured authorized targets:")
-        for target in config.targets:
-            emit(f"  - {target}")
-        for target in args.target or []:
-            validated = (
-                config.scope.validate_url(target)
-                if target.lower().startswith(("http://", "https://"))
-                else config.scope.validate_target(target)
-            )
-            emit(f"Validated: {validated}")
-        return 0
-
     if args.command == "inspect-http":
         if not config.web_enabled:
             raise RuntimeError("Web module is disabled in configuration")
@@ -220,9 +254,7 @@ def _run(args: argparse.Namespace) -> int:
 
     engine = CoreEngine(config, database)
     if args.command == "scan":
-        targets = args.target or list(config.targets)
-        if len(targets) > 256:
-            raise NmapError("A scan is limited to 256 explicit targets")
+        targets = [args.target]
         if any(target.lower().startswith(("http://", "https://")) for target in targets):
             raise NmapError(
                 "Configured URL targets are web-only; select IP, CIDR, or hostname targets for Nmap"
@@ -298,7 +330,7 @@ def _run(args: argparse.Namespace) -> int:
             raise RuntimeError("Web module is disabled in configuration")
         if args.dns:
             target = args.dns
-            if not _confirm([target], args.yes):
+            if not _confirm([_safe_display_target(target)], args.yes):
                 emit("DNS lookup cancelled.")
                 return 1
             addresses = resolve_authorized_target(
@@ -455,15 +487,147 @@ def _tls_id(host: str, check: str) -> str:
     return "tls-" + hashlib.sha256(f"{host}|{check}".encode()).hexdigest()[:16]
 
 
+def _is_maintenance_invocation(argv: list[str]) -> bool:
+    commands = {
+        "doctor",
+        "modules",
+        "scan",
+        "analyze",
+        "web",
+        "inspect-http",
+        "assets",
+        "report",
+        "compare",
+        "history",
+        "config",
+    }
+    index = 0
+    while index < len(argv):
+        item = argv[index]
+        if item == "--config":
+            index += 2
+            continue
+        if item in {"-v", "--verbose", "-q", "--quiet"}:
+            index += 1
+            continue
+        return item in commands
+    return False
+
+
+def _handle_exception(exc: Exception, verbose: bool) -> int:
+    if verbose:
+        logging.exception("Command failed")
+    print(f"Error: {exc}", file=sys.stderr)
+    return 2
+
+
+def _run_assessment(args: argparse.Namespace) -> int:
+    if not math.isfinite(args.timeout) or args.timeout <= 0 or args.timeout > 3600:
+        return _handle_exception(
+            ValueError("Timeout must be finite, greater than zero, and at most 3600 seconds"),
+            args.verbose,
+        )
+    selected = _select_modules(args)
+    if not selected:
+        print(
+            "Choose one or more module flags and a single positional target; use "
+            "`reconforge -h` for examples."
+        )
+        return 0
+    if not args.target:
+        print("Error: a positional target is required for the selected module(s).", file=sys.stderr)
+        return 2
+    try:
+        if "://" in args.target:
+            if any(module in selected for module in ("scan", "dns")):
+                raise ScopeError(
+                    "HTTP(S) URLs can only be used with the web and TLS modules"
+                )
+            scope = ScopeManager([args.target])
+            target = scope.validate_url(args.target)
+        else:
+            if "/" in args.target:
+                raise ScopeError(
+                    "Target must be one IPv4/IPv6 address or hostname, not a CIDR"
+                )
+            scope = ScopeManager([args.target])
+            target = scope.validate_target(args.target, resolve=False)
+    except ScopeError as exc:
+        return _handle_exception(exc, args.verbose)
+    if not _confirm([_safe_display_target(target)], args.yes):
+        print("Assessment cancelled.")
+        return 1
+    try:
+        output_directory, database_path = _assessment_paths(args)
+        orchestrator = AssessmentOrchestrator(
+            Database(database_path),
+            output_directory,
+            timeout=args.timeout,
+        )
+        result = orchestrator.run(
+            target, selected, confirmed=True, scope=scope
+        )
+    except (OSError, sqlite3.Error, ValueError, ScopeError) as exc:
+        return _handle_exception(exc, args.verbose)
+    print(f"Assessment {result.scan_id}: {result.status} — {_safe_display_target(target)}")
+    for module in result.module_results:
+        suffix = f" ({module.error})" if module.error else ""
+        print(f"  {module.module}: {module.status}{suffix}")
+    for report in result.report_metadata:
+        print(f"  report: {report.path}")
+    return 0 if result.status == "completed" else 1
+
+
+def _select_modules(args: argparse.Namespace) -> list[str]:
+    if args.A:
+        return list(MODULES)
+    return [module for module in MODULES if getattr(args, module)]
+
+
+def _safe_display_target(target: str) -> str:
+    parsed = urlsplit(target)
+    if not parsed.scheme:
+        return target
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+
+
+def _assessment_paths(args: argparse.Namespace) -> tuple[str, str]:
+    preferences = configparser.ConfigParser()
+    if args.config:
+        try:
+            with Path(args.config).expanduser().open(encoding="utf-8") as file:
+                preferences.read_file(file)
+        except (OSError, configparser.Error) as exc:
+            raise ConfigurationError(
+                f"Unable to read general preferences from {args.config}: {exc}"
+            ) from exc
+    general = preferences["general"] if preferences.has_section("general") else {}
+    output_directory = (
+        args.output_dir or general.get("output_directory", "reports")
+    )
+    database_path = (
+        args.database
+        or general.get(
+            "database_path",
+            str(Path.home() / ".local" / "share" / "reconforge" / "history.sqlite3"),
+        )
+    )
+    return output_directory, database_path
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    actual_argv = list(sys.argv[1:] if argv is None else argv)
+    maintenance = _is_maintenance_invocation(actual_argv)
+    parser = build_maintenance_parser() if maintenance else build_parser()
+    args = parser.parse_args(actual_argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.WARNING,
         format="%(levelname)s: %(message)s",
     )
     try:
-        return _run(args)
+        if maintenance:
+            return _run_maintenance(args)
+        return _run_assessment(args)
     except KeyboardInterrupt:
         print("Error: operation interrupted.", file=sys.stderr)
         return 130
@@ -480,10 +644,7 @@ def main(argv: list[str] | None = None) -> int:
         RuntimeError,
         OSError,
     ) as exc:
-        if args.verbose:
-            logging.exception("Command failed")
-        print(f"Error: {exc}", file=sys.stderr)
-        return 2
+        return _handle_exception(exc, args.verbose)
 
 
 if __name__ == "__main__":

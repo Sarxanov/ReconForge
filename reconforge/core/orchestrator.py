@@ -1,0 +1,812 @@
+"""Run independent, explicitly selected assessment modules."""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+from datetime import datetime, timezone
+import hashlib
+import json
+import logging
+import math
+from pathlib import Path
+from typing import Iterable
+from urllib.parse import urlsplit, urlunsplit
+
+from .exceptions import ModuleUnavailableError, ScopeError
+from .models import (
+    Asset,
+    Evidence,
+    Finding,
+    ModuleResult,
+    Observation,
+    ReportMetadata,
+    Relationship,
+    ScanResult,
+    Severity,
+)
+from .registry import ModuleRegistry, built_in_registry
+from .scope import ResolvedTarget, ScopeManager
+from ..http_inspector import HttpInspectionResult
+from ..integrations.nmap import NmapError, NmapUnavailableError
+from ..modules.analysis.comparison import compare_scans
+from ..modules.web.dns import DNSInspectionResult, DNSRecord
+from ..modules.web.tls import TLSInspectionResult
+from ..reporter import generate_report, write_report
+from ..reporting.html import generate_html_report
+from ..reporting.json_report import generate_json_report
+from ..storage.database import Database
+
+
+MODULES = ("scan", "web", "dns", "tls", "osint", "vuln", "map")
+MODULE_ENTRY_NAMES = {
+    "scan": "network.scan",
+    "web": "web.inspect",
+    "dns": "web.dns",
+    "tls": "web.tls",
+}
+
+
+class AssessmentOrchestrator:
+    """Validate a per-run target, isolate module failures, and save reports."""
+
+    def __init__(
+        self,
+        database: Database,
+        output_directory: str | Path = "reports",
+        *,
+        registry: ModuleRegistry | None = None,
+        timeout: float = 10.0,
+    ) -> None:
+        if not math.isfinite(timeout) or timeout <= 0 or timeout > 3600:
+            raise ValueError(
+                "Timeout must be finite, greater than zero, and at most 3600 seconds"
+            )
+        self.database = database
+        self.output_directory = Path(output_directory)
+        self.registry = registry or built_in_registry()
+        self.timeout = timeout
+
+    def run(
+        self,
+        target: str,
+        selected_modules: Iterable[str],
+        *,
+        confirmed: bool = False,
+        scope: ScopeManager | None = None,
+    ) -> ScanResult:
+        """Execute selected modules independently for a single authorized target."""
+        selected = tuple(dict.fromkeys(selected_modules))
+        if not selected or any(name not in MODULES for name in selected):
+            raise ValueError("At least one known assessment module must be selected")
+        if not confirmed:
+            raise ScopeError("Explicit confirmation is required for active assessment")
+        scope = scope or ScopeManager([target])
+        is_url = "://" in target
+        if is_url:
+            if any(name in selected for name in ("scan", "dns")):
+                raise ScopeError("URL targets can only be used with web and TLS modules")
+            canonical_target = scope.validate_url(target)
+        else:
+            if "/" in target:
+                raise ScopeError("Target must be one IPv4/IPv6 address or hostname, not a CIDR")
+            canonical_target = scope.validate_target(target, resolve=False)
+        assessment_target = _safe_target(canonical_target)
+        started = _now()
+        assessment = ScanResult(
+            scan_type="assessment",
+            targets=[assessment_target],
+            start_time=started,
+        )
+
+        for module in selected:
+            module_started = _now()
+            entry_name = MODULE_ENTRY_NAMES.get(module)
+            if entry_name is None:
+                assessment.module_results.append(
+                    ModuleResult(
+                        module=module,
+                        status="unavailable",
+                        started_at=module_started,
+                        ended_at=_now(),
+                        error=f"The {module} module is not implemented in this release.",
+                    )
+                )
+                continue
+            try:
+                entry = self.registry.get(entry_name)
+            except KeyError:
+                assessment.module_results.append(
+                    ModuleResult(
+                        module=module,
+                        status="unavailable",
+                        started_at=module_started,
+                        ended_at=_now(),
+                        error=f"No implementation is registered for {module}.",
+                    )
+                )
+                continue
+            if not entry.enabled:
+                assessment.module_results.append(
+                    ModuleResult(
+                        module=module,
+                        status="skipped",
+                        started_at=module_started,
+                        ended_at=_now(),
+                        error="Module is disabled in general preferences.",
+                    )
+                )
+                continue
+
+            try:
+                payload = self._run_module(module, entry.module, canonical_target, scope)
+                normalized = self._normalize_payload(
+                    module, payload, assessment_target, assessment.scan_id
+                )
+                _merge_results(assessment, normalized)
+                error = _payload_error(payload)
+                payload_status = getattr(payload, "status", "")
+                module_status = (
+                    "failed"
+                    if payload_status == "failed"
+                    else "partial"
+                    if error or payload_status == "partial"
+                    else "completed"
+                )
+                summary = _payload_summary(module, payload)
+                summary["observation_count"] = len(normalized.observations)
+                summary["duration_ms"] = _elapsed_ms(module_started, _now())
+                assessment.module_results.append(
+                    ModuleResult(
+                        module=module,
+                        status=module_status,
+                        started_at=module_started,
+                        ended_at=_now(),
+                        error=error,
+                        summary=summary,
+                    )
+                )
+            except NmapUnavailableError as exc:
+                assessment.module_results.extend(
+                    [
+                        ModuleResult(
+                            module=module,
+                            status="unavailable",
+                            started_at=module_started,
+                            ended_at=_now(),
+                            error=str(exc),
+                        ),
+                        ModuleResult(
+                            module="nmap.execution",
+                            status="unavailable",
+                            started_at=module_started,
+                            ended_at=_now(),
+                            error=str(exc),
+                        ),
+                        ModuleResult(
+                            module="nmap.xml.parse",
+                            status="skipped",
+                            started_at=module_started,
+                            ended_at=_now(),
+                            error="Nmap did not run, so no XML was available to parse.",
+                        ),
+                    ]
+                )
+            except NmapError as exc:
+                assessment.module_results.append(
+                    ModuleResult(
+                        module=module,
+                        status="failed",
+                        started_at=module_started,
+                        ended_at=_now(),
+                        error=str(exc),
+                    )
+                )
+                if exc.stage == "parsing":
+                    execution_status, parse_status = "completed", "failed"
+                else:
+                    execution_status, parse_status = "failed", "skipped"
+                assessment.module_results.extend(
+                    [
+                        ModuleResult(
+                            module="nmap.execution",
+                            status=execution_status,
+                            started_at=module_started,
+                            ended_at=_now(),
+                            error=str(exc) if execution_status == "failed" else "",
+                        ),
+                        ModuleResult(
+                            module="nmap.xml.parse",
+                            status=parse_status,
+                            started_at=module_started,
+                            ended_at=_now(),
+                            error=str(exc) if parse_status == "failed" else
+                            "No valid Nmap XML was available to parse.",
+                        ),
+                    ]
+                )
+            except ModuleUnavailableError as exc:
+                assessment.module_results.append(
+                    ModuleResult(
+                        module=module,
+                        status="unavailable",
+                        started_at=module_started,
+                        ended_at=_now(),
+                        error=str(exc),
+                    )
+                )
+            except Exception as exc:
+                logging.error("Assessment module %s failed: %s", module, exc)
+                assessment.module_results.append(
+                    ModuleResult(
+                        module=module,
+                        status="failed",
+                        started_at=module_started,
+                        ended_at=_now(),
+                        error=str(exc) or exc.__class__.__name__,
+                    )
+                )
+
+        for module_result in assessment.module_results:
+            module_result.summary.setdefault(
+                "duration_ms",
+                _elapsed_ms(module_result.started_at, module_result.ended_at),
+            )
+            module_result.summary.setdefault(
+                "observation_count",
+                sum(
+                    observation.source == module_result.module
+                    for observation in assessment.observations
+                ),
+            )
+        statuses = {result.status for result in assessment.module_results}
+        if statuses <= {"completed"}:
+            assessment.status = "completed"
+        elif statuses == {"failed"}:
+            assessment.status = "failed"
+        else:
+            assessment.status = "partial"
+
+        scan_result = next(
+            (item for item in assessment.module_results if item.module == "scan"), None
+        )
+        if scan_result and scan_result.status in {"completed", "partial"}:
+            self._add_network_history(assessment)
+        report_status = self._generate_reports(assessment)
+        assessment.module_results.append(report_status)
+        if report_status.status != "completed" and assessment.status == "completed":
+            assessment.status = "partial"
+        assessment.end_time = _now()
+        self.database.save_scan(
+            assessment,
+            report_paths=[item.path for item in assessment.report_metadata],
+        )
+        return assessment
+
+    def _run_module(self, name, module, target, scope):
+        if name == "scan":
+            resolved = scope.resolve_target(target)
+            scope.validate_resolved(resolved)
+            return module.run(
+                [resolved],
+                scope,
+                confirmed=True,
+                timeout=max(1.0, min(self.timeout, 3600.0)),
+            )
+        if name == "web":
+            return module.run(
+                _web_url(target),
+                scope,
+                confirmed=True,
+                timeout=max(1.0, min(self.timeout, 60.0)),
+            )
+        if name == "dns":
+            return module.run(
+                target,
+                scope,
+                confirmed=True,
+                timeout=max(1.0, min(self.timeout, 60.0)),
+            )
+        if name == "tls":
+            return module.run(
+                _web_url(target),
+                scope,
+                confirmed=True,
+                timeout=max(1.0, min(self.timeout, 30.0)),
+            )
+        raise ValueError(f"Unknown module: {name}")
+
+    def _normalize_payload(self, name, payload, target, assessment_id):
+        if isinstance(payload, ScanResult):
+            if name == "scan":
+                for host in payload.hosts:
+                    if host.address == "unknown":
+                        continue
+                    payload.assets.append(
+                        Asset(
+                            id=host.address,
+                            address=host.address,
+                            hostname=host.hostnames[0] if host.hostnames else "",
+                            asset_type="host",
+                            metadata={"state": host.state},
+                        )
+                    )
+                _add_network_observations(payload)
+            return payload
+        if isinstance(payload, HttpInspectionResult):
+            result = ScanResult(scan_type="web", targets=[target])
+            result.metadata["http"] = {
+                "url": payload.url,
+                "final_url": payload.final_url,
+                "status_code": payload.status_code,
+                "headers": payload.headers,
+                "response_time_ms": payload.response_time_ms,
+                "content_type": payload.content_type,
+                "content_length": payload.content_length,
+                "https_inspected": payload.https_inspected,
+                "server": payload.server,
+                "technologies": payload.technologies,
+                "cookies": payload.cookies,
+                "redirect_chain": payload.redirect_chain,
+                "page_metadata": payload.page_metadata,
+                "public_metadata": payload.public_metadata,
+                "error": payload.error,
+            }
+            hostname = urlsplit(payload.url).hostname or target
+            asset_id = f"web:{hostname}"
+            result.assets.append(
+                Asset(
+                    id=asset_id,
+                    address=hostname,
+                    hostname=hostname,
+                    asset_type="web",
+                    metadata={"url": payload.url},
+                )
+            )
+            evidence_id, _ = self._add_observation(
+                result,
+                assessment_id,
+                name,
+                asset_id,
+                "web.http_response",
+                result.metadata["http"],
+            )
+            result.findings.extend(payload.findings)
+            for finding in result.findings:
+                if not finding.evidence_ids:
+                    finding.evidence_ids.append(evidence_id)
+            for technology in payload.technologies:
+                self._add_observation(
+                    result,
+                    assessment_id,
+                    name,
+                    asset_id,
+                    "web.technology_hint",
+                    technology,
+                )
+            for cookie in payload.cookies:
+                self._add_observation(
+                    result,
+                    assessment_id,
+                    name,
+                    asset_id,
+                    "web.cookie_attributes",
+                    cookie,
+                )
+            return result
+        if name == "dns" and isinstance(payload, list):
+            payload = DNSInspectionResult(
+                hostname=target,
+                records=[DNSRecord("A", str(address)) for address in payload],
+            )
+        if name == "dns" and isinstance(payload, DNSInspectionResult):
+            result = ScanResult(scan_type="dns", targets=[target])
+            hostname = payload.hostname
+            addresses = [
+                item.value for item in payload.records
+                if item.record_type in {"A", "AAAA"}
+            ]
+            result.metadata["dns"] = {
+                "hostname": hostname,
+                "addresses": addresses,
+                "records": [
+                    {"type": item.record_type, "value": item.value, "ttl": item.ttl}
+                    for item in payload.records
+                ],
+                "query_status": payload.query_status,
+                "errors": payload.errors,
+            }
+            result.assets.append(
+                Asset(
+                    id=f"domain:{hostname}",
+                    address=hostname,
+                    hostname=hostname,
+                    asset_type="domain",
+                )
+            )
+            domain_asset_id = f"domain:{hostname}"
+            for record in payload.records:
+                evidence_id, observation_id = self._add_observation(
+                    result,
+                    assessment_id,
+                    name,
+                    domain_asset_id,
+                    f"dns.record.{record.record_type.lower()}",
+                    {"record_type": record.record_type, "value": record.value, "ttl": record.ttl},
+                )
+                if record.record_type in {"A", "AAAA"}:
+                    address = record.value.split()[0]
+                    asset_id = f"ip:{address}"
+                    result.assets.append(
+                        Asset(
+                            id=asset_id,
+                            address=address,
+                            hostname=hostname,
+                            asset_type="ip",
+                        )
+                    )
+                    relation_id = hashlib.sha256(
+                        f"{domain_asset_id}|{asset_id}|resolves_to".encode()
+                    ).hexdigest()[:20]
+                    result.relationships.append(
+                        Relationship(
+                            id=f"relationship-{relation_id}",
+                            source_asset_id=domain_asset_id,
+                            target_asset_id=asset_id,
+                            relationship_type="resolves_to",
+                            evidence_ids=[evidence_id],
+                            metadata={"observation_id": observation_id},
+                        )
+                    )
+            for record_type, status in payload.query_status.items():
+                self._add_observation(
+                    result,
+                    assessment_id,
+                    name,
+                    domain_asset_id,
+                    "dns.query_status",
+                    {"record_type": record_type, "status": status},
+                )
+            return result
+        if name == "tls" and isinstance(payload, TLSInspectionResult):
+            result = ScanResult(scan_type="tls", targets=[target])
+            result.metadata["tls"] = asdict(payload)
+            hostname = payload.host
+            asset_id = f"tls:{hostname}:{payload.port}"
+            result.assets.append(
+                Asset(
+                    id=asset_id,
+                    address=payload.endpoint_address or hostname,
+                    hostname=hostname,
+                    asset_type="tls",
+                    metadata={"port": payload.port},
+                )
+            )
+            certificate = asdict(payload)
+            evidence_id, _ = self._add_observation(
+                result,
+                assessment_id,
+                name,
+                asset_id,
+                "tls.certificate",
+                certificate,
+            )
+            if payload.expired:
+                result.findings.append(
+                    Finding(
+                        id=_finding_id(hostname, "expired"),
+                        title="TLS certificate is expired",
+                        description="The verified certificate validity period has ended.",
+                        severity=Severity.MEDIUM,
+                        category="tls",
+                        affected_asset=hostname,
+                        evidence=f"Certificate notAfter: {payload.not_after}",
+                        recommendation="Renew the certificate and verify automated renewal.",
+                        confidence="observed",
+                        evidence_ids=[evidence_id],
+                    )
+                )
+            if payload.hostname_matches is False:
+                result.findings.append(
+                    Finding(
+                        id=_finding_id(hostname, "hostname"),
+                        title="TLS certificate hostname verification failed",
+                        description="The presented certificate did not verify for the requested hostname.",
+                        severity=Severity.MEDIUM,
+                        category="tls",
+                        affected_asset=hostname,
+                        evidence=payload.error,
+                        recommendation="Install a certificate with a subject alternative name matching the requested hostname.",
+                        confidence="observed",
+                        evidence_ids=[evidence_id],
+                    )
+                )
+            return result
+        raise TypeError(f"Module {name} returned unsupported data: {type(payload).__name__}")
+
+    @staticmethod
+    def _add_observation(result, assessment_id, module, asset_id, kind, value):
+        serialized = json.dumps(value, sort_keys=True, default=str)
+        digest = hashlib.sha256(
+            f"{module}|{kind}|{asset_id}|{serialized}".encode()
+        ).hexdigest()[:20]
+        evidence_id = f"evidence-{digest}"
+        observation_id = f"observation-{digest}"
+        result.evidence.append(
+            Evidence(
+                id=evidence_id,
+                source=module,
+                value=serialized,
+            )
+        )
+        result.observations.append(
+            Observation(
+                id=observation_id,
+                asset_id=asset_id,
+                kind=kind,
+                value=value,
+                source=module,
+                evidence_ids=[evidence_id],
+            )
+        )
+        return evidence_id, observation_id
+
+    def _add_network_history(self, assessment: ScanResult) -> None:
+        previous = self._previous_network_assessment(assessment)
+        if previous is None:
+            return
+        current_network = ScanResult(
+            hosts=assessment.hosts,
+            assets=[item for item in assessment.assets if item.asset_type == "host"],
+            findings=[],
+        )
+        previous_network = ScanResult(
+            hosts=previous.hosts,
+            assets=[item for item in previous.assets if item.asset_type == "host"],
+            findings=[],
+        )
+        comparison = compare_scans(previous_network, current_network)
+        assessment.metadata["network_comparison"] = comparison
+        scan_result = next(
+            (item for item in assessment.module_results if item.module == "scan"), None
+        )
+        if scan_result is not None:
+            scan_result.summary["historical_changes"] = {
+                "new_hosts": len(comparison["new_assets"]),
+                "new_services": len(comparison["new_open_services"]),
+                "changed_services": len(comparison["changed_service_metadata"]),
+                "hosts_no_longer_observed": len(comparison["no_longer_observed_assets"]),
+            }
+
+    def _previous_network_assessment(
+        self, assessment: ScanResult
+    ) -> ScanResult | None:
+        current_addresses = {
+            assessment.targets[0],
+            *assessment.metadata.get("resolved_targets", {}).get(
+                assessment.targets[0], []
+            ),
+        } if assessment.targets else set()
+        for item in self.database.list_scans():
+            if item["scan_id"] == assessment.scan_id:
+                continue
+            if not current_addresses.intersection(item["targets"]):
+                continue
+            previous = self.database.get_scan(item["scan_id"])
+            if previous.scan_type == "nmap" and previous.hosts:
+                return previous
+            if any(
+                module.module == "scan"
+                and module.status in {"completed", "partial"}
+                for module in previous.module_results
+            ):
+                return previous
+        return None
+
+    def _generate_reports(self, assessment):
+        started = _now()
+        paths = []
+        failures = []
+        reports = (
+            ("markdown", "md", lambda: generate_report(assessment)),
+            ("html", "html", lambda: generate_html_report(assessment)),
+            ("json", "json", lambda: assessment.to_json(indent=2) + "\n"),
+        )
+        for report_format, extension, renderer in reports:
+            try:
+                path = write_report(
+                    renderer(),
+                    self.output_directory,
+                    f"reconforge-{assessment.scan_id}.{extension}",
+                )
+                assessment.report_metadata.append(
+                    ReportMetadata(report_format, str(path))
+                )
+                paths.append(str(path))
+            except (OSError, ValueError) as exc:
+                logging.error("Unable to generate %s report: %s", report_format, exc)
+                failures.append(f"{report_format}: {exc}")
+        return ModuleResult(
+            module="reporting",
+            status="failed" if failures and not paths else "partial" if failures else "completed",
+            started_at=started,
+            ended_at=_now(),
+            error="; ".join(failures),
+            summary={
+                "generated": paths,
+                "duration_ms": _elapsed_ms(started, _now()),
+                "observation_count": len(assessment.observations),
+            },
+        )
+
+
+def _merge_results(target: ScanResult, source: ScanResult) -> None:
+    target.scanner = source.scanner or target.scanner
+    target.args = source.args or target.args
+    target.input_path = source.input_path or target.input_path
+    target.hosts.extend(source.hosts)
+    target.assets.extend(source.assets)
+    target.observations.extend(source.observations)
+    target.evidence.extend(source.evidence)
+    target.relationships.extend(source.relationships)
+    target.findings.extend(source.findings)
+    target.module_results.extend(source.module_results)
+    target.metadata.update(source.metadata)
+    for collection in (
+        target.assets,
+        target.observations,
+        target.evidence,
+        target.relationships,
+        target.findings,
+        target.module_results,
+    ):
+        seen = set()
+        unique = []
+        for item in collection:
+            identity = getattr(item, "id", getattr(item, "module", None))
+            if identity not in seen:
+                seen.add(identity)
+                unique.append(item)
+        collection[:] = unique
+
+
+def _payload_error(payload) -> str:
+    error = getattr(payload, "error", "") or ""
+    if isinstance(payload, HttpInspectionResult):
+        public_errors = [
+            f"{name}: {item['error']}"
+            for name, item in payload.public_metadata.items()
+            if item.get("error")
+        ]
+        if public_errors:
+            error = "; ".join(filter(None, [error, *public_errors]))
+    if isinstance(payload, ScanResult):
+        errors = payload.metadata.get("operational_errors", [])
+        error = "; ".join(
+            [error, *(
+                item.get("error", "")
+                for item in errors
+                if item.get("error")
+            )]
+        ).strip("; ")
+        if payload.status == "failed" and not error:
+            return "The module produced no valid scan result."
+    return error
+
+
+def _payload_summary(module, payload):
+    if isinstance(payload, ScanResult):
+        return {
+            "hosts": len(payload.hosts),
+            "assets": len(payload.assets),
+            "findings": len(payload.findings),
+            "observations": len(payload.observations),
+        }
+    if isinstance(payload, DNSInspectionResult):
+        return {
+            "records": len(payload.records),
+            "record_types": sorted({item.record_type for item in payload.records}),
+            "query_status": payload.query_status,
+        }
+    if isinstance(payload, list):
+        return {"addresses": len(payload)}
+    if isinstance(payload, HttpInspectionResult):
+        return {
+            "status_code": payload.status_code,
+            "redirected": payload.redirected,
+            "technologies": len(payload.technologies),
+        }
+    if isinstance(payload, TLSInspectionResult):
+        return {"certificate_verified": payload.certificate_verified}
+    return {"module": module}
+
+
+def _web_url(target: str) -> str:
+    if "://" in target:
+        return target
+    if target.startswith("[") and target.endswith("]"):
+        host = target
+    elif ":" in target and target.count(":") > 1:
+        host = f"[{target}]"
+    else:
+        host = target
+    return f"https://{host}"
+
+
+def _safe_target(target: str) -> str:
+    parsed = urlsplit(target)
+    if not parsed.scheme:
+        return target
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+
+
+def _add_network_observations(result: ScanResult) -> None:
+    """Create evidence-backed host-to-service relationships for open ports."""
+    assets = {asset.id for asset in result.assets}
+    for host in result.hosts:
+        if host.address == "unknown":
+            continue
+        for port in host.ports:
+            if port.state.lower() != "open" or port.number is None:
+                continue
+            service_id = f"service:{host.address}/{port.protocol}/{port.number}"
+            if service_id not in assets:
+                result.assets.append(
+                    Asset(
+                        id=service_id,
+                        address=host.address,
+                        hostname=host.hostnames[0] if host.hostnames else "",
+                        asset_type="service",
+                        metadata={
+                            "port": port.number,
+                            "protocol": port.protocol,
+                            "service": port.service,
+                            "product": port.product,
+                            "version": port.version,
+                            "confidence": port.confidence,
+                        },
+                    )
+                )
+                assets.add(service_id)
+            observation = next(
+                (
+                    item
+                    for item in result.observations
+                    if item.asset_id == host.address
+                    and item.kind == "network.port"
+                    and item.value.get("number") == port.number
+                    and item.value.get("protocol") == port.protocol
+                ),
+                None,
+            )
+            if observation is None or not observation.evidence_ids:
+                continue
+            relation_id = hashlib.sha256(
+                f"{host.address}|{service_id}|exposes".encode()
+            ).hexdigest()[:20]
+            result.relationships.append(
+                Relationship(
+                    id=f"relationship-{relation_id}",
+                    source_asset_id=host.address,
+                    target_asset_id=service_id,
+                    relationship_type="exposes",
+                    evidence_ids=list(observation.evidence_ids),
+                )
+            )
+
+
+def _finding_id(target: str, check: str) -> str:
+    digest = hashlib.sha256(f"{target}|{check}".encode()).hexdigest()[:16]
+    return f"tls-{digest}"
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _elapsed_ms(start: str, end: str) -> float:
+    try:
+        started = datetime.fromisoformat(start)
+        finished = datetime.fromisoformat(end)
+    except ValueError:
+        return 0.0
+    return round(max(0.0, (finished - started).total_seconds() * 1000), 2)

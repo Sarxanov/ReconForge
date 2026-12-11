@@ -11,11 +11,13 @@ python -m pip install --upgrade pip
 pip install -e ".[test]"
 ```
 
-The `test` extra installs pytest. ReconForge itself has no third-party runtime Python dependencies. `python -m pip install -e .` is sufficient for runtime use.
+The package installs `dnspython` for DNS record queries. `pip install -e
+"[test]"` also installs pytest; `python -m pip install -e .` is sufficient for
+runtime use.
 
 ## Nmap (optional)
 
-Nmap is used only by the active `scan` command. Install it separately using the supported package manager for your Linux distribution, for example:
+Nmap is used only by the active `-scan` module. Install it separately using the supported package manager for your Linux distribution, for example:
 
 ```bash
 sudo apt update
@@ -29,12 +31,13 @@ ReconForge does not install system packages, require root, or automatically run 
 ```bash
 reconforge --help
 reconforge --version
-reconforge doctor
+reconforge -h
 python -m reconforge
 ```
 
-`reconforge doctor` reports Nmap as optional when it is not installed.
+Nmap is optional unless `-scan` is selected; an unavailable Nmap executable is
+reported in that module's status.
 
 ## Configuration
 
-`reconforge config init` creates `~/.config/reconforge/config.ini` with mode `0600`; it fails rather than overwriting. The default scope is loopback only. Assessment history is stored under `~/.local/share/reconforge/` with owner-only database file permissions, and newly created reports use mode `0600`. Paths can be changed explicitly in config or with a report command's `--output`.
+No configuration initialization is required for positional-target assessments. Optional general preferences may specify `output_directory` and `database_path` in a `[general]` INI section; target-specific entries are ignored. Assessment history defaults to `~/.local/share/reconforge/` with owner-only database file permissions, and newly created reports use mode `0600`. Paths can also be selected with `--database` and `--output-dir`.

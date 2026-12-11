@@ -11,3 +11,7 @@ class ScopeError(ReconForgeError, ValueError):
 
 class ConfigurationError(ReconForgeError, ValueError):
     """Configuration is missing or invalid."""
+
+
+class ModuleUnavailableError(ReconForgeError):
+    """A module cannot run because a required dependency or capability is absent."""

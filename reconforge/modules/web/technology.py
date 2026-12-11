@@ -13,6 +13,8 @@ class _MetadataParser(HTMLParser):
         self.title = ""
         self.in_title = False
         self.generator = ""
+        self.description = ""
+        self.keywords = ""
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = {key.lower(): value or "" for key, value in attrs}
@@ -20,6 +22,13 @@ class _MetadataParser(HTMLParser):
             self.in_title = True
         if tag.lower() == "meta" and attributes.get("name", "").lower() == "generator":
             self.generator = attributes.get("content", "")[:200]
+        if tag.lower() == "meta":
+            name = attributes.get("name", "").lower()
+            content = attributes.get("content", "")[:500]
+            if name == "description" and not self.description:
+                self.description = content
+            elif name == "keywords" and not self.keywords:
+                self.keywords = content
 
     def handle_endtag(self, tag: str) -> None:
         if tag.lower() == "title":
@@ -61,3 +70,27 @@ def identify_technologies(
                 {"name": f"Page title: {parser.title}", "evidence": "HTML title element", "confidence": "low"}
             )
     return results
+
+
+def extract_page_metadata(
+    headers: dict[str, str], body: bytes
+) -> dict[str, str]:
+    """Extract bounded public HTML metadata without following page links."""
+    lower = {key.lower(): value for key, value in headers.items()}
+    if not body or "html" not in lower.get("content-type", "").lower():
+        return {}
+    parser = _MetadataParser()
+    try:
+        parser.feed(body.decode("utf-8", errors="replace"))
+    except ValueError:
+        return {}
+    return {
+        key: value
+        for key, value in (
+            ("title", parser.title),
+            ("description", parser.description),
+            ("keywords", parser.keywords),
+            ("generator", parser.generator),
+        )
+        if value
+    }

@@ -33,7 +33,53 @@ def test_nmap_invocation_uses_fixed_args_and_scoped_target():
     assert "-oX" in args and "127.0.0.1" in args
     assert result.hosts[0].ports[0].state == "open"
     assert result.metadata["profile"] == "service-light"
+    assert result.status == "completed"
+    assert {item.module: item.status for item in result.module_results} == {
+        "nmap.execution": "completed",
+        "nmap.xml.parse": "completed",
+    }
+    assert result.metadata["raw_xml_evidence"]
+    assert any(item.value == XML for item in result.evidence)
     assert run.call_args.kwargs["timeout"] == pytest.approx(600.0)
+
+
+def test_nonzero_nmap_exit_preserves_valid_xml_and_separates_statuses():
+    integration = NmapIntegration()
+    integration.executable = "/usr/bin/nmap"
+    calls = [
+        SimpleNamespace(stdout="Nmap version 7.95", stderr="", returncode=0),
+        SimpleNamespace(stdout=XML, stderr="partial scan warning", returncode=1),
+    ]
+    with patch("reconforge.integrations.nmap.subprocess.run", side_effect=calls):
+        result = integration.scan(
+            ["127.0.0.1"], ScopeManager(["127.0.0.1"]), confirmed=True
+        )
+
+    statuses = {item.module: item.status for item in result.module_results}
+    assert result.hosts
+    assert result.status == "partial"
+    assert statuses["nmap.execution"] == "partial"
+    assert statuses["nmap.xml.parse"] == "completed"
+    assert "partial scan warning" in result.metadata["operational_errors"][0]["error"]
+
+
+def test_malformed_nmap_xml_reports_parser_failure_separately():
+    integration = NmapIntegration()
+    integration.executable = "/usr/bin/nmap"
+    calls = [
+        SimpleNamespace(stdout="Nmap version 7.95", stderr="", returncode=0),
+        SimpleNamespace(stdout="<invalid", stderr="", returncode=0),
+    ]
+    with patch("reconforge.integrations.nmap.subprocess.run", side_effect=calls):
+        result = integration.scan(
+            ["127.0.0.1"], ScopeManager(["127.0.0.1"]), confirmed=True
+        )
+
+    statuses = {item.module: item.status for item in result.module_results}
+    assert result.status == "failed"
+    assert statuses["nmap.execution"] == "completed"
+    assert statuses["nmap.xml.parse"] == "failed"
+    assert "parse Nmap XML" in result.metadata["operational_errors"][0]["error"]
 
 
 def test_nmap_scan_rejects_out_of_scope_before_process_execution():

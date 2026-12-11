@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reconforge"
-version = "2.1.1"
+version = "3.0.0"
 description = "Scoped CLI reconnaissance and security assessment toolkit"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 authors = [{name = "Tuncay Sarxanlı"}]
-dependencies = []
+dependencies = ["dnspython>=2.6"]
 
 [project.optional-dependencies]
 test = ["pytest>=7.0"]

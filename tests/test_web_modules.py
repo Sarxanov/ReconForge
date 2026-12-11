@@ -57,6 +57,7 @@ def test_tls_inspection_keeps_certificate_verification_enabled():
     connection.getpeercert.return_value = {
         "subject": ((("commonName", "example.test"),),),
         "issuer": ((("commonName", "Test CA"),),),
+        "subjectAltName": (("DNS", "example.test"), ("DNS", "www.example.test")),
         "notBefore": "Jan  1 00:00:00 2025 GMT",
         "notAfter": "Jan  1 00:00:00 2035 GMT",
     }
@@ -73,6 +74,11 @@ def test_tls_inspection_keeps_certificate_verification_enabled():
     assert result.certificate_verified is True
     assert result.hostname_matches is True
     assert result.tls_version == "TLSv1.3"
+    assert result.subject_alt_names == [
+        {"type": "DNS", "value": "example.test"},
+        {"type": "DNS", "value": "www.example.test"},
+    ]
+    assert result.chain_validated is True
     context.wrap_socket.assert_called_once_with(raw_socket, server_hostname="example.test")
     assert result.endpoint_address == "192.0.2.10"
 
@@ -96,6 +102,7 @@ def test_tls_verification_failure_is_an_inspection_error_not_a_finding():
     ):
         result = inspect_tls("example.test", scope, confirmed=True)
     assert result.certificate_verified is False
+    assert result.chain_validated is False
     assert result.hostname_matches is False
     assert "verification failed" in result.error.lower()
 

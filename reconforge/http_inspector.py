@@ -6,15 +6,16 @@ from dataclasses import dataclass, field
 from http.client import HTTPConnection, HTTPException, HTTPResponse
 import math
 from time import monotonic
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler
 import ssl
+import xml.etree.ElementTree as ET
 
 from .core.exceptions import ScopeError
 from .core.models import Finding
 from .core.scope import ResolvedTarget, ScopeManager
 from .modules.web.connection import connect_numeric
-from .modules.web.technology import identify_technologies
+from .modules.web.technology import extract_page_metadata, identify_technologies
 
 SECURITY_HEADERS = (
     "Strict-Transport-Security",
@@ -25,7 +26,9 @@ SECURITY_HEADERS = (
     "Permissions-Policy",
 )
 MAX_RESPONSE_BYTES = 64 * 1024
+MAX_PUBLIC_METADATA_BYTES = 16 * 1024
 MAX_REDIRECTS = 5
+MAX_COOKIE_HEADERS = 64
 SENSITIVE_RESPONSE_HEADERS = {
     "set-cookie",
     "set-cookie2",
@@ -56,9 +59,28 @@ class HttpInspectionResult:
     redirected: bool = False
     response_time_ms: float | None = None
     content_type: str = ""
+    content_length: int | None = None
+    https_inspected: bool = False
     server: str = ""
     technologies: list[dict[str, str]] = field(default_factory=list)
+    cookies: list[dict[str, object]] = field(default_factory=list)
+    redirect_chain: list[dict[str, object]] = field(default_factory=list)
+    page_metadata: dict[str, str] = field(default_factory=dict)
+    public_metadata: dict[str, dict[str, object]] = field(default_factory=dict)
+    response_body_truncated: bool = False
     findings: list[Finding] = field(default_factory=list)
+
+
+@dataclass
+class _FetchedResponse:
+    status: int
+    headers: dict[str, str]
+    body: bytes
+    final_url: str
+    redirects: list[dict[str, object]]
+    cookies: list[dict[str, object]]
+    body_truncated: bool
+    response_time_ms: float
 
 
 class _PinnedHTTPConnection(HTTPConnection):
@@ -139,9 +161,22 @@ def _safe_headers(items) -> dict[str, str]:
         headers[normalized] = (
             "[redacted]"
             if sensitive
+            else _safe_location(value)
+            if lowered == "location"
             else value.strip()
         )
     return headers
+
+
+def _safe_location(value: str) -> str:
+    """Keep redirect paths for context while dropping potentially secret queries."""
+    parsed = urlsplit(value.strip())
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+
+
+def _safe_url(value: str) -> str:
+    parsed = urlsplit(value)
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
 
 
 class _ScopedRedirectHandler(HTTPRedirectHandler):
@@ -180,7 +215,10 @@ def _request_once(
     address: str,
     timeout: float,
     user_agent: str,
-) -> tuple[int, str, dict[str, str], bytes]:
+    *,
+    max_response_bytes: int = MAX_RESPONSE_BYTES,
+    include_metadata: bool = False,
+):
     hostname, scheme, port, path = _request_target(url)
     context = ssl.create_default_context() if scheme == "https" else None
     connection = _PinnedHTTPConnection(hostname, port, address, timeout, context)
@@ -194,9 +232,19 @@ def _request_once(
         connection.putheader("Connection", "close")
         connection.endheaders()
         response: HTTPResponse = connection.getresponse()
-        headers = _safe_headers(response.getheaders())
-        body = response.read(MAX_RESPONSE_BYTES)
-        return response.status, response.reason or "", headers, body
+        raw_headers = response.getheaders()
+        headers = _safe_headers(raw_headers)
+        body = response.read(max_response_bytes + 1)
+        truncated = len(body) > max_response_bytes
+        body = body[:max_response_bytes]
+        result = (response.status, response.reason or "", headers, body)
+        if include_metadata:
+            location = next(
+                (value.strip() for key, value in raw_headers if key.lower() == "location"),
+                "",
+            )
+            return (*result, _cookie_metadata(raw_headers), truncated, location)
+        return result
     finally:
         connection.close()
 
@@ -207,7 +255,10 @@ def _pinned_request(
     timeout: float,
     user_agent: str,
     destination: ResolvedTarget | None = None,
-) -> tuple[int, str, dict[str, str], bytes]:
+    *,
+    deadline: float | None = None,
+    max_response_bytes: int = MAX_RESPONSE_BYTES,
+):
     try:
         destination = destination or scope.resolve_url(url)
         scope.validate_resolved(destination)
@@ -217,7 +268,24 @@ def _pinned_request(
     failures: list[str] = []
     for address in destination.addresses:
         try:
-            return _request_once(url, address, timeout, user_agent)
+            remaining = timeout
+            if deadline is not None:
+                remaining = min(timeout, deadline - monotonic())
+                if remaining <= 0:
+                    raise TimeoutError("Overall HTTP inspection timeout exceeded")
+            response = _request_once(
+                url,
+                address,
+                remaining,
+                user_agent,
+                max_response_bytes=max_response_bytes,
+                include_metadata=True,
+            )
+            if len(response) == 4:
+                return (*response, [], False, "")
+            if len(response) == 6:
+                return (*response, "")
+            return response
         except (OSError, HTTPException, ssl.SSLError, TimeoutError) as exc:
             failures.append(f"{address}: {exc}")
     detail = "; ".join(failures) or "no validated destinations"
@@ -227,7 +295,7 @@ def _pinned_request(
 def inspect_http_url(
     url: str,
     timeout: float = 10.0,
-    user_agent: str = "ReconForge/2.1 (authorized security assessment)",
+    user_agent: str = "ReconForge/3.0 (authorized security assessment)",
     *,
     scope: ScopeManager | None = None,
     confirmed: bool = False,
@@ -245,55 +313,39 @@ def inspect_http_url(
     except ScopeError as exc:
         raise HttpInspectionError(str(exc)) from exc
 
-    result = HttpInspectionResult(url=url)
+    result = HttpInspectionResult(url=_safe_url(url))
     started = monotonic()
-    current_url = url
-    visited = {url}
-    pinned_next: ResolvedTarget | None = None
-    for redirect_count in range(MAX_REDIRECTS + 1):
-        result.final_url = current_url
-        try:
-            status, _reason, headers, body = _pinned_request(
-                current_url, scope, timeout, user_agent, pinned_next
-            )
-            pinned_next = None
-        except HttpInspectionError:
-            raise
-        except (OSError, HTTPException, ssl.SSLError, TimeoutError) as exc:
-            result.error = str(exc)
-            break
-        result.status_code = status
-        result.headers = _safe_headers(headers.items())
-        lower_headers = {key.lower(): value for key, value in headers.items()}
-        location = lower_headers.get("location")
-        if status in REDIRECT_CODES and location:
-            destination_url = urljoin(current_url, location)
-            try:
-                _validate_url(destination_url)
-                # Resolve and validate now, before following the redirect.
-                pinned_next = scope.resolve_url(destination_url)
-                scope.validate_resolved(pinned_next)
-            except (HttpInspectionError, ScopeError) as exc:
-                raise HttpInspectionError(f"Redirect blocked: {exc}") from exc
-            if destination_url in visited:
-                result.error = "Redirect loop detected"
-                break
-            if redirect_count == MAX_REDIRECTS:
-                result.error = f"Redirect limit exceeded ({MAX_REDIRECTS})"
-                break
-            visited.add(destination_url)
-            current_url = destination_url
-            result.redirected = True
-            continue
-        # A non-2xx HTTP status is a valid response observation, not an
-        # inspection failure. Preserve the status code and headers as evidence.
-        break
-
-    result.response_time_ms = round((monotonic() - started) * 1000, 2)
-    if result.status_code is None:
+    deadline = started + timeout
+    try:
+        response = _fetch_chain(
+            url,
+            scope,
+            timeout,
+            user_agent,
+            deadline=deadline,
+        )
+    except HttpInspectionError:
+        raise
+    except (OSError, HTTPException, ssl.SSLError, TimeoutError) as exc:
+        result.error = str(exc)
+        result.response_time_ms = round((monotonic() - started) * 1000, 2)
         return result
+
+    result.final_url = _safe_url(response.final_url)
+    result.status_code = response.status
+    result.headers = response.headers
+    result.redirect_chain = response.redirects
+    result.redirected = bool(response.redirects)
+    result.cookies = response.cookies
+    result.response_body_truncated = response.body_truncated
+    result.response_time_ms = response.response_time_ms
     lower_headers = {key.lower(): value for key, value in result.headers.items()}
     result.content_type = lower_headers.get("content-type", "")
+    result.https_inspected = urlsplit(result.final_url).scheme.lower() == "https"
+    try:
+        result.content_length = int(lower_headers.get("content-length", ""))
+    except ValueError:
+        result.content_length = None
     result.server = lower_headers.get("server", "")
     result.present_security_headers = [
         header for header in SECURITY_HEADERS if header.lower() in lower_headers
@@ -303,11 +355,188 @@ def inspect_http_url(
         for header in SECURITY_HEADERS
         if header not in result.present_security_headers
     ]
-    result.technologies = identify_technologies(result.headers, body if not result.error else b"")
+    result.technologies = identify_technologies(result.headers, response.body)
+    result.page_metadata = extract_page_metadata(result.headers, response.body)
+    if "html" in result.content_type.lower():
+        result.public_metadata = _inspect_public_metadata(
+            result.final_url,
+            scope,
+            timeout,
+            user_agent,
+            deadline,
+        )
     from .modules.security.checks import analyze_security_headers
 
     result.findings = analyze_security_headers(result.final_url or url, result.headers)
     return result
+
+
+def _fetch_chain(
+    url: str,
+    scope: ScopeManager,
+    timeout: float,
+    user_agent: str,
+    *,
+    deadline: float,
+    max_response_bytes: int = MAX_RESPONSE_BYTES,
+) -> _FetchedResponse:
+    started = monotonic()
+    current_url = url
+    visited = {url}
+    redirects: list[dict[str, object]] = []
+    cookies: list[dict[str, object]] = []
+    pinned_next: ResolvedTarget | None = None
+    for redirect_count in range(MAX_REDIRECTS + 1):
+        response = _pinned_request(
+            current_url,
+            scope,
+            timeout,
+            user_agent,
+            pinned_next,
+            deadline=deadline,
+            max_response_bytes=max_response_bytes,
+        )
+        (
+            status,
+            _reason,
+            headers,
+            body,
+            response_cookies,
+            truncated,
+            raw_location,
+        ) = response
+        headers = _safe_headers(headers.items())
+        cookies.extend(response_cookies)
+        lower_headers = {key.lower(): value for key, value in headers.items()}
+        location = raw_location or lower_headers.get("location")
+        if status in REDIRECT_CODES and location:
+            destination_url = urljoin(current_url, location)
+            try:
+                _validate_url(destination_url)
+                pinned_next = scope.resolve_url(destination_url)
+                scope.validate_resolved(pinned_next)
+            except (HttpInspectionError, ScopeError) as exc:
+                raise HttpInspectionError(
+                    "Redirect blocked: destination is invalid or outside authorized scope"
+                ) from exc
+            if destination_url in visited:
+                raise HttpInspectionError("Redirect loop detected")
+            if redirect_count == MAX_REDIRECTS:
+                raise HttpInspectionError(
+                    f"Redirect limit exceeded ({MAX_REDIRECTS})"
+                )
+            redirects.append(
+                {"from": current_url, "to": destination_url, "status": status}
+            )
+            visited.add(destination_url)
+            current_url = destination_url
+            continue
+        return _FetchedResponse(
+            status=status,
+            headers=headers,
+            body=body,
+            final_url=_safe_url(current_url),
+            redirects=[
+                {
+                    "from": _safe_url(str(item["from"])),
+                    "to": _safe_url(str(item["to"])),
+                    "status": item["status"],
+                }
+                for item in redirects
+            ],
+            cookies=cookies,
+            body_truncated=truncated,
+            response_time_ms=round((monotonic() - started) * 1000, 2),
+        )
+    raise HttpInspectionError("Redirect handling terminated unexpectedly")
+
+
+def _cookie_metadata(headers) -> list[dict[str, object]]:
+    """Extract cookie security attributes without retaining names or values."""
+    cookies = []
+    for key, value in headers:
+        if key.lower() != "set-cookie" or len(cookies) >= MAX_COOKIE_HEADERS:
+            continue
+        attributes = {}
+        for item in value.split(";")[1:]:
+            key_value = item.strip().split("=", 1)
+            if not key_value[0]:
+                continue
+            attributes[key_value[0].lower()] = (
+                key_value[1].strip() if len(key_value) == 2 else ""
+            )
+        same_site = attributes.get("samesite", "")
+        cookies.append(
+            {
+                "secure": "secure" in attributes,
+                "httponly": "httponly" in attributes,
+                "samesite": same_site[:32].lower() or None,
+            }
+        )
+    return cookies
+
+
+def _inspect_public_metadata(
+    page_url: str,
+    scope: ScopeManager,
+    timeout: float,
+    user_agent: str,
+    deadline: float,
+) -> dict[str, dict[str, object]]:
+    parsed = urlsplit(page_url)
+    results: dict[str, dict[str, object]] = {}
+    for filename in ("robots.txt", "sitemap.xml"):
+        metadata_url = urlunsplit(
+            (parsed.scheme, parsed.netloc, f"/{filename}", "", "")
+        )
+        if monotonic() >= deadline:
+            results[filename] = {"status": "not_checked", "reason": "timeout budget exhausted"}
+            continue
+        try:
+            response = _fetch_chain(
+                metadata_url,
+                scope,
+                min(timeout, 2.0),
+                user_agent,
+                deadline=deadline,
+                max_response_bytes=MAX_PUBLIC_METADATA_BYTES,
+            )
+        except (HttpInspectionError, OSError, HTTPException, ssl.SSLError, TimeoutError) as exc:
+            results[filename] = {"status": "error", "error": str(exc)[:500]}
+            continue
+        item: dict[str, object] = {
+            "status": response.status,
+            "final_url": response.final_url,
+            "redirects": response.redirects,
+            "truncated": response.body_truncated,
+        }
+        if response.status < 200 or response.status >= 300:
+            item["available"] = False
+        elif filename == "robots.txt":
+            directives = []
+            for line in response.body.decode("utf-8", errors="replace").splitlines():
+                value = line.strip()
+                if value and not value.startswith("#") and ":" in value:
+                    name, content = value.split(":", 1)
+                    if name.strip().lower() in {"user-agent", "allow", "disallow", "sitemap"}:
+                        directives.append(
+                            {"directive": name.strip().lower(), "value": content.strip()[:512]}
+                        )
+                if len(directives) >= 100:
+                    break
+            item.update({"available": True, "directives": directives})
+        else:
+            try:
+                root = ET.fromstring(response.body)
+                locations = sum(
+                    element.tag.rsplit("}", 1)[-1].lower() == "loc"
+                    for element in root.iter()
+                )
+                item.update({"available": True, "location_count": locations})
+            except ET.ParseError:
+                item.update({"available": True, "parse_status": "invalid_xml"})
+        results[filename] = item
+    return results
 
 
 inspect_url = inspect_http_url
