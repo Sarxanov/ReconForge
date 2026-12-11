@@ -11,6 +11,7 @@ ReconForge is a Python 3.10+ CLI. Runtime dependencies are intentionally small;
 - `core/orchestrator.py` validates one canonical target, runs selected modules independently, supplies validated network observations to dependent Web/TLS checks, records explicit module statuses, persists history, and generates Markdown/JSON reports.
 - `core/models.py` defines shared dataclasses for assets, hosts, ports, services, observations, evidence, relationships, module results, findings, and scan results, with JSON conversion.
 - `core/registry.py` registers trusted built-in modules explicitly. It never searches the filesystem for executable plugins.
+- `core/dependencies.py` builds a dependency-first plan from canonical registry metadata, validates declared evidence contracts, and records each approval, denial, unavailable module, or evidence-based satisfaction.
 - `integrations/nmap.py` runs a fixed Nmap argument profile as a list, captures exit status and bounded stderr/XML evidence, enforces a total timeout, and reports execution and XML-parse status separately.
 - `modules/` contains network, web, security-check, and comparison behavior.
 - `modules/web/dns.py` performs bounded, non-recursive queries for common record types; `ScopeManager` remains the active-connection address pinning boundary.
@@ -39,7 +40,9 @@ Module states are `completed` (applicable checks succeeded), `partial` (some
 applicable work failed or was incomplete), `failed` (the requested operation
 could not run), `skipped` (intentionally not run), `not_applicable` (the module
 does not apply to the target), and `unavailable` (not implemented or not
-provided). A module failure does not stop independent selected modules.
+provided). `denied` records an explicit dependency denial and is not an
+operational error. A denied or unavailable required dependency blocks the
+requesting module, while independent selected modules continue.
 
 ## Extension boundary
 
@@ -50,9 +53,22 @@ New built-ins must expose the common module metadata and `run` interface, accept
 - `core/registry.py` provides deterministic static registration, module metadata,
   dependency declarations, availability checks, missing-dependency checks, and
   circular-dependency validation.
-- `core/dependencies.py` implements the ASK policy. An additional module is
-  never selected without approval; non-interactive sessions deny it and retain
-  the original module selection separately.
+- `core/dependencies.py` resolves dependencies using `ModuleMetadata.dependencies`
+  and evidence requirements; aliases are CLI-facing only. The resolver handles
+  transitive graphs, rejects cycles and missing declarations, and deduplicates
+  modules in its deterministic execution plan. New registered modules do not
+  require resolver changes.
+- Dependency decisions are recorded in assessment metadata and JSON, including
+  requesting and required modules, decision source, evidence status and
+  references, target, assessment ID, and reason. Existing evidence satisfies a
+  requirement only when its required values, evidence references, asset, target,
+  and scope are valid for the current assessment.
+- Additional modules are never added silently. Interactive approval records an
+  `interactive` source, `--approve-dependencies` records
+  `explicit_approval`, and non-interactive execution defaults to denial with
+  `non_interactive_default`; legacy boolean approver callbacks record an
+  `explicit_decision` when they deny. Denied, disabled, and unavailable
+  dependencies appear as coverage limitations rather than operational errors.
 - `core/correlation.py` creates only evidence-supported relationships such as
   DNS `resolves_to`, certificate `uses_certificate`, and asset graph links.
 - `modules/osint/` provides passive provider adapters with status and provenance.
@@ -61,5 +77,19 @@ New built-ins must expose the common module metadata and `run` interface, accept
   vulnerabilities by intrusive activity.
 - `modules/map/` builds normalized graph nodes and relationships for JSON and
   interactive HTML report rendering.
-- The execution layer uses bounded independent-module futures and runs
-  evidence-dependent VULN/MAP work after collected observations are available.
+- The execution layer consumes the dependency plan, respects declared
+  `execution_after` relationships and execution modes, uses bounded concurrent
+  futures for independent work, and runs analysis after assessment modules.
+
+## Registering a module with dependencies
+
+Register a trusted implementation in `built_in_registry` with a canonical
+identifier, one or more distinct CLI aliases, and `ModuleMetadata`. Declare
+dependency identifiers using canonical registry names. For dependencies that
+can be skipped when prior evidence is sufficient, declare the provider output,
+observation kinds, required fields, and any value patterns in
+`EvidenceRequirement`; the provider's metadata must declare that output.
+Dependency approval and evidence checks are then handled by the shared resolver.
+The module must accept the orchestrator's scope-aware execution context and
+return shared result models. `ModuleRegistry.validate()` checks missing
+dependencies, output contracts, and cycles before planning.

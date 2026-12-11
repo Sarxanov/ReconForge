@@ -136,6 +136,12 @@ def generate_html_report(scan: ScanResult) -> str:
         "<li>" + escape(item.module) + ": "
         + escape(module_status_description(item.status))
         + (
+            " " + escape(item.error)
+            if item.status in {"skipped", "unavailable", "awaiting_approval", "denied"}
+            and item.error
+            else ""
+        )
+        + (
             " This is not an execution failure."
             if item.status == "not_applicable"
             else ""
@@ -152,16 +158,23 @@ def generate_html_report(scan: ScanResult) -> str:
             "denied",
         }
     )
+    coverage_status = {
+        "denied": "was explicitly denied",
+        "unavailable": "is unavailable",
+        "disabled": "is disabled",
+    }
     dependency_limitations = "".join(
         "<li>Dependency "
         + escape(str(item.get("required_module") or "unknown"))
         + " requested by "
         + escape(str(item.get("requesting_module") or "unknown"))
-        + " was explicitly denied: "
+        + " "
+        + escape(coverage_status[str(item["status"])])
+        + ": "
         + escape(str(item.get("reason") or "No reason recorded"))
         + "</li>"
-        for item in scan.metadata.get("denied_dependencies", [])
-        if isinstance(item, dict)
+        for item in scan.metadata.get("dependency_decisions", [])
+        if isinstance(item, dict) and item.get("status") in coverage_status
     )
     comparison = scan.metadata.get("network_comparison")
     comparison_card = ""
