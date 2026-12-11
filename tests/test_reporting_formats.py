@@ -1,6 +1,13 @@
 import json
 
-from reconforge.core.models import Finding, Host, ModuleResult, Port, ScanResult, Severity
+from reconforge.core.models import (
+    Finding,
+    Host,
+    ModuleResult,
+    Port,
+    ScanResult,
+    Severity,
+)
 from reconforge.reporter import generate_report, write_report
 from reconforge.reporting.html import generate_html_report
 from reconforge.reporting.json_report import generate_json_report
@@ -80,3 +87,114 @@ def test_force_does_not_follow_symlink_outside_report_directory(tmp_path):
     else:
         raise AssertionError("report writer must refuse a symlink destination")
     assert outside.read_text() == "protected"
+
+
+def test_error_classification_and_durations_match_markdown_json_and_rich(capsys):
+    from reconforge.cli import _display_assessment
+
+    scan = ScanResult(
+        scan_id="outcome-test",
+        status="partial",
+        metadata={
+            "duration_ms": 1234.567,
+            "operational_errors": [
+                {"component": "dns", "error": "IP targets are not queried."},
+                {"component": "osint", "error": "Implementation unavailable."},
+                {
+                    "component": "partial.module",
+                    "target": "https://example.test/",
+                    "error": "one endpoint timed out",
+                }
+            ],
+        },
+        module_results=[
+            ModuleResult(
+                "dns",
+                "not_applicable",
+                error="Forward record queries need a hostname.",
+            ),
+            ModuleResult("osint", "unavailable", error="Not implemented."),
+            ModuleResult("optional", "skipped", error="Disabled by configuration."),
+            ModuleResult("network", "failed"),
+            ModuleResult(
+                "partial.module",
+                "partial",
+                error="one endpoint timed out",
+                summary={"duration_ms": 1250},
+            ),
+            ModuleResult("web", "completed", error="A recorded check failed."),
+        ],
+    )
+
+    markdown = generate_report(scan)
+    encoded = json.loads(generate_json_report(scan))
+    html = generate_html_report(scan)
+    _display_assessment(scan, "example.test", no_color=True)
+    rich_output = capsys.readouterr().out
+
+    assert "Operational errors: **3**." in markdown
+    assert "| Operational errors | 3 |" in markdown
+    assert "not_applicable" in markdown
+    assert "unavailable" in markdown
+    assert "No operational error" not in markdown
+    assert markdown.count("one endpoint timed out") == 1
+    assert "1.23s" in markdown
+    assert "1.25s" in markdown
+    assert "1.23s" in rich_output
+    assert "1.25s" in rich_output
+    assert "3 operational error(s)" in rich_output
+    assert "3 operational error(s)" in html
+    assert "Forward record queries need a hostname." not in html
+    assert encoded["metadata"]["operational_error_count"] == 3
+    assert encoded["metadata"]["duration_ms"] == 1234.567
+    assert encoded["module_results"][4]["summary"]["duration_ms"] == 1250
+
+
+def test_recommendations_are_deduplicated_and_grouped_by_category():
+    duplicate = "Set the observed header to a valid value."
+    scan = ScanResult(
+        findings=[
+            Finding(
+                "f1", "Header A", "Weak value", Severity.LOW, "web-headers",
+                "https://example.test", "Header A: bad", duplicate,
+                evidence_ids=["e1"],
+            ),
+            Finding(
+                "f2", "Header B", "Weak value", Severity.LOW, "web-headers",
+                "https://example.test", "Header B: bad", duplicate,
+                evidence_ids=["e2"],
+            ),
+            Finding(
+                "f3", "Certificate", "Expired", Severity.MEDIUM, "tls",
+                "example.test", "notAfter", duplicate,
+                evidence_ids=["e3"],
+            ),
+            Finding(
+                "f4", "Certificate", "Expired", Severity.MEDIUM, "tls",
+                "example.test", "notAfter", "Renew the certificate.",
+                evidence_ids=["e4"],
+            ),
+        ]
+    )
+
+    report = generate_report(scan)
+    recommendations = report.split("## 12. Recommendations\n", 1)[1].split(
+        "\n## 13.", 1
+    )[0]
+    assert recommendations.count(duplicate) == 1
+    assert "### web-headers" in recommendations
+    assert "### tls" in recommendations
+
+
+def test_no_actionable_recommendations_are_explicit():
+    scan = ScanResult(
+        findings=[
+            Finding(
+                "f1", "Observation", "Informational", Severity.INFORMATIONAL,
+                "web-headers", "https://example.test", "observed", "",
+                evidence_ids=["e1"],
+            )
+        ]
+    )
+    report = generate_report(scan)
+    assert "No actionable, evidence-supported recommendations were identified." in report

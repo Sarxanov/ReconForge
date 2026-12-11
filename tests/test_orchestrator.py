@@ -224,8 +224,12 @@ def test_web_module_normalizes_observations_and_evidence(tmp_path):
     assert result.status == "completed"
     assert {item.kind for item in result.observations} == {
         "web.http_response",
+        "web.security_header",
         "web.technology_hint",
     }
+    assert len(
+        [item for item in result.observations if item.kind == "web.security_header"]
+    ) == 6 * len(result.metadata["http_inspections"])
     assert {item.source for item in result.evidence} == {"web"}
     assert all(
         set(item.evidence_ids) <= {evidence.id for evidence in result.evidence}

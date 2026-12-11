@@ -172,6 +172,8 @@ class Database:
         serialized = result.to_dict()
         payload = json.dumps(serialized, sort_keys=True)
         evidence_ids = {item.id for item in result.evidence}
+        if len(evidence_ids) != len(result.evidence):
+            raise ValueError("Assessment contains duplicate evidence IDs")
         asset_ids = {item.id for item in result.assets}
         if len(asset_ids) != len(result.assets):
             raise ValueError("Assessment contains duplicate asset IDs")
@@ -194,6 +196,8 @@ class Database:
             (item.id, item.evidence_ids)
             for item in (*result.observations, *result.relationships, *result.findings)
         ]
+        if any(not item.evidence_ids for item in result.findings):
+            raise ValueError("Every finding must reference supporting evidence")
         for item_id, identifiers in references:
             if any(identifier not in evidence_ids for identifier in identifiers):
                 raise ValueError(f"Item {item_id} references missing evidence")

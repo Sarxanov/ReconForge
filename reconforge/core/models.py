@@ -79,7 +79,7 @@ class Asset:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
-@dataclass
+@dataclass(frozen=True)
 class Evidence:
     """Source material supporting one or more normalized observations."""
 

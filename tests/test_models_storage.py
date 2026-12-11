@@ -45,7 +45,11 @@ def _result():
                 "finding-1", "Header missing", "Observed missing header",
                 Severity.INFORMATIONAL, "web", "https://127.0.0.1",
                 "No CSP header", "Review policy",
+                evidence_ids=["fixture-evidence"],
             )
+        ],
+        evidence=[
+            Evidence("fixture-evidence", "fixture", "successful response without CSP")
         ],
     )
 
@@ -179,6 +183,8 @@ def test_resaving_assessment_preserves_report_references(tmp_path):
 def test_schema_v1_migration_preserves_existing_assessments_and_report_paths(tmp_path):
     path = tmp_path / "legacy.sqlite3"
     result = _result()
+    result.evidence = []
+    result.findings[0].evidence_ids = []
     legacy_payload = result.to_dict()
     legacy_payload["schema_version"] = 1
     for key in (
@@ -276,6 +282,29 @@ def test_database_rejects_references_to_missing_evidence(tmp_path):
     ]
     with pytest.raises(ValueError, match="missing evidence"):
         database.save_scan(result)
+
+
+def test_database_rejects_duplicate_evidence_ids_and_findings_without_evidence(tmp_path):
+    database = Database(tmp_path / "history.sqlite3")
+    duplicate = _result()
+    duplicate.evidence.append(
+        Evidence("fixture-evidence", "fixture", "different immutable content")
+    )
+    with pytest.raises(ValueError, match="duplicate evidence IDs"):
+        database.save_scan(duplicate)
+
+    unlinked = _result()
+    unlinked.findings[0].evidence_ids = []
+    with pytest.raises(ValueError, match="Every finding"):
+        database.save_scan(unlinked)
+
+
+def test_evidence_records_are_immutable():
+    from dataclasses import FrozenInstanceError
+
+    evidence = Evidence("immutable-evidence", "fixture", "captured value")
+    with pytest.raises(FrozenInstanceError):
+        evidence.value = "changed"
 
 
 def test_database_rejects_observations_and_relationships_without_assets(tmp_path):
