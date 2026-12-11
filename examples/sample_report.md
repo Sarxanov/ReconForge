@@ -9,7 +9,9 @@ Assessment ID: `sample-fixture`
 
 Assessment **COMPLETED** for the explicitly supplied scope (192.0.2.10, 192.0.2.11).
 
-Observed 2 host(s), 0 distinct asset(s), 2 open service endpoint(s), and 0 evidence-backed finding(s). No finding does not establish that no vulnerabilities exist.
+Observed 2 host(s), 0 distinct asset(s), 2 open service endpoint(s), and 0 finding(s). No finding does not establish that no vulnerabilities exist.
+
+Operational errors: **0**.
 
 Open services: **2**
 
@@ -24,7 +26,7 @@ Open services: **2**
 | Scope | 192.0.2.10, 192.0.2.11 |
 | Started | 2023-11-14T22:13:20+00:00 |
 | Completed | not recorded |
-| Duration | not recorded ms |
+| Total assessment duration | not recorded |
 | Input | tests/fixtures/sample_scan.xml |
 
 ## 4. Assessment Statistics
@@ -68,25 +70,25 @@ No findings were recorded. This does not establish that no vulnerabilities exist
 
 ## 11. Module Execution
 
-| Module | Status | Duration (ms) | Observations | Error |
+| Module | Status | Module duration | Observations | Error |
 | --- | --- | ---: | ---: | --- |
 | nmap.xml.parse | COMPLETED | not recorded | 4 | — |
 
 ## 12. Recommendations
 
-No evidence-specific recommendations were generated. Review the observed data and validate it against the authorized system's requirements.
+No actionable, evidence-supported recommendations were identified.
 
 ## 13. Limitations
 
-Results represent only collected observations. An open port is not by itself a vulnerability, and an observation is not automatically a finding.
+No additional coverage limitations were recorded.
 
 ## 14. Evidence and Provenance
 
-| Observation | Asset | Source | Evidence references | Observed at |
-| --- | --- | --- | --- | --- |
-| network.host_state | 192.0.2.10 | nmap-xml | evidence-9e2a347836c4825975cd (nmap-xml) | 2023-11-14T22:13:20+00:00 |
-| network.port | 192.0.2.10 | nmap-xml | evidence-1f137b0802bb5131dd02 (nmap-xml) | 2023-11-14T22:13:20+00:00 |
-| network.port | 192.0.2.10 | nmap-xml | evidence-74bf3a9be2a51739262e (nmap-xml) | 2023-11-14T22:13:20+00:00 |
-| network.host_state | 192.0.2.11 | nmap-xml | evidence-53be08919a6812bf6619 (nmap-xml) | 2023-11-14T22:13:20+00:00 |
+| Observation | Asset | Details | Source | Evidence references | Observed at |
+| --- | --- | --- | --- | --- | --- |
+| network.host_state | 192.0.2.10 | — | nmap-xml | evidence-9e2a347836c4825975cd (nmap-xml) | 2023-11-14T22:13:20+00:00 |
+| network.port | 192.0.2.10 | — | nmap-xml | evidence-1f137b0802bb5131dd02 (nmap-xml) | 2023-11-14T22:13:20+00:00 |
+| network.port | 192.0.2.10 | — | nmap-xml | evidence-74bf3a9be2a51739262e (nmap-xml) | 2023-11-14T22:13:20+00:00 |
+| network.host_state | 192.0.2.11 | — | nmap-xml | evidence-53be08919a6812bf6619 (nmap-xml) | 2023-11-14T22:13:20+00:00 |
 
 Evidence records retained: **4**.

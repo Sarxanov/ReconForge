@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Iterable
 from xml.sax.saxutils import escape
 
+from .core.outcomes import format_duration_ms, module_error_text, operational_errors
 from .http_inspector import HttpInspectionResult
 from .nmap_parser import ScanResult
 
@@ -43,22 +44,7 @@ def generate_report(
     open_ports = list(open_ports_by_key.values())
     distinct_open_ports = set(open_ports_by_key)
     host_addresses = {host.address for host in scan.hosts if host.address != "unknown"}
-    operational_errors = list(scan.metadata.get("operational_errors", []))
-    for module in scan.module_results:
-        if module.error:
-            operational_errors.append(
-                {"component": module.module, "error": module.error}
-            )
-    operational_errors = list(
-        {
-            (
-                item.get("component", ""),
-                item.get("target") or item.get("url") or "",
-                item.get("error", ""),
-            ): item
-            for item in operational_errors
-        }.values()
-    )
+    errors = operational_errors(scan)
     web_items = scan.metadata.get("http_inspections", [])
     if not web_items and isinstance(scan.metadata.get("http"), dict):
         web_items = [scan.metadata["http"]]
@@ -93,7 +79,9 @@ def generate_report(
         "",
         f"Observed {len(host_addresses)} host(s), {len(assets)} distinct asset(s), "
         f"{len(distinct_open_ports)} open service endpoint(s), and {len(findings)} "
-        "evidence-backed finding(s). No finding does not establish that no vulnerabilities exist.",
+        "finding(s). No finding does not establish that no vulnerabilities exist.",
+        "",
+        f"Operational errors: **{len(errors)}**.",
         "",
         f"Open services: **{len(distinct_open_ports)}**",
         "",
@@ -108,7 +96,7 @@ def generate_report(
         f"| Scope | {_cell(', '.join(scan.targets) or 'not recorded')} |",
         f"| Started | {_cell(scan.start_time or 'not recorded')} |",
         f"| Completed | {_cell(scan.end_time or 'not recorded')} |",
-        f"| Duration | {_cell(duration_ms if duration_ms is not None else 'not recorded')} ms |",
+        f"| Total assessment duration | {_cell(format_duration_ms(duration_ms))} |",
         f"| Input | {_cell(scan.input_path or 'not applicable')} |",
         "",
         "## 4. Assessment Statistics",
@@ -121,7 +109,7 @@ def generate_report(
         f"| Normalized observations | {len(scan.observations)} |",
         f"| Evidence records | {len(scan.evidence)} |",
         f"| Findings | {len(findings)} |",
-        f"| Operational errors | {len(operational_errors)} |",
+        f"| Operational errors | {len(errors)} |",
         "",
         "## 5. Discovered Assets",
         "",
@@ -324,7 +312,7 @@ def generate_report(
     if scan.module_results:
         lines.extend(
             [
-                "| Module | Status | Duration (ms) | Observations | Error |",
+                "| Module | Status | Module duration | Observations | Error |",
                 "| --- | --- | ---: | ---: | --- |",
             ]
         )
@@ -336,9 +324,9 @@ def generate_report(
                     for value in (
                         module.module,
                         module.status.upper(),
-                        module.summary.get("duration_ms", "not recorded"),
+                        format_duration_ms(module.summary.get("duration_ms")),
                         module.summary.get("observation_count", 0),
-                        module.error or "—",
+                        module_error_text(module, errors) or "—",
                     )
                 )
                 + " |"
@@ -346,43 +334,49 @@ def generate_report(
     else:
         lines.append("No module execution statuses were recorded.")
     lines.extend(["", "## 12. Recommendations", ""])
-    recommendations = list(
-        dict.fromkeys(
-            finding.recommendation for finding in findings if finding.recommendation
-        )
-    )
-    if recommendations:
-        lines.extend(f"- {_cell(item)}" for item in recommendations)
+    recommendations_by_category: dict[str, list[str]] = {}
+    seen_recommendations: set[str] = set()
+    for finding in findings:
+        recommendation = finding.recommendation.strip()
+        if recommendation and recommendation not in seen_recommendations:
+            category = finding.category or "general"
+            recommendations_by_category.setdefault(category, [])
+            recommendations_by_category[category].append(recommendation)
+            seen_recommendations.add(recommendation)
+    if recommendations_by_category:
+        for category, recommendations in sorted(recommendations_by_category.items()):
+            lines.extend([f"### {_cell(category)}", ""])
+            lines.extend(f"- {_cell(item)}" for item in recommendations)
+            lines.append("")
     else:
-        lines.append(
-            "No evidence-specific recommendations were generated. Review the observed data "
-            "and validate it against the authorized system's requirements."
-        )
+        lines.append("No actionable, evidence-supported recommendations were identified.")
     lines.extend(["", "## 13. Limitations", ""])
-    lines.append(
-        "Results represent only collected observations. An open port is not by itself a "
-        "vulnerability, and an observation is not automatically a finding."
-    )
+    limitations = []
     for module in scan.module_results:
-        if module.status in {"partial", "failed", "skipped", "not_applicable", "unavailable"}:
-            detail = f" — {_cell(module.error)}" if module.error else ""
-            lines.append(
-                f"- **{_cell(module.module)}: {_cell(module.status)}**{detail}"
+        if module.status in {"partial", "failed"}:
+            limitations.append(
+                f"**{module.module}** did not complete all requested checks; see "
+                "Module Execution for its operational error details."
             )
-    for error in operational_errors:
-        if not error.get("component") and not error.get("error"):
-            continue
-        lines.append(
-            f"- Operational error ({_cell(error.get('component') or 'inspection')}): "
-            f"{_cell(error.get('error') or 'unknown error')}"
-        )
+        elif module.status == "skipped":
+            limitations.append(
+                f"**{module.module}** was skipped, so its checks were not performed."
+            )
+        elif module.status == "unavailable":
+            limitations.append(
+                f"**{module.module}** is unavailable in this release; its checks were not performed."
+            )
+    if limitations:
+        lines.extend(f"- {_cell(item)}" for item in dict.fromkeys(limitations))
+    else:
+        lines.append("No additional coverage limitations were recorded.")
     lines.extend(["", "## 14. Evidence and Provenance", ""])
     evidence_by_id = {item.id: item for item in scan.evidence}
     if scan.observations:
         lines.extend(
             [
-                "| Observation | Asset | Source | Evidence references | Observed at |",
-                "| --- | --- | --- | --- | --- |",
+                "| Observation | Asset | Details | Source | Evidence references | Observed at |",
+                "| --- | --- | --- | --- | --- | --- |",
             ]
         )
         for observation in scan.observations[:500]:
@@ -391,6 +385,18 @@ def generate_report(
                 for identifier in observation.evidence_ids
                 if identifier in evidence_by_id
             ]
+            details = ""
+            if observation.kind == "web.security_header":
+                value = observation.value
+                details = "; ".join(
+                    (
+                        f"Header: {value.get('header_name', 'unknown')}",
+                        f"State: {value.get('state', 'unknown')}",
+                        f"Value: {value.get('observed_value')!r}",
+                        f"HTTP status: {value.get('response_status', 'unknown')}",
+                        f"Endpoint: {value.get('endpoint', 'unknown')}",
+                    )
+                )
             lines.append(
                 "| "
                 + " | ".join(
@@ -398,6 +404,7 @@ def generate_report(
                     for value in (
                         observation.kind,
                         observation.asset_id,
+                        details or "—",
                         observation.source,
                         ", ".join(refs) or "no evidence reference",
                         observation.observed_at,

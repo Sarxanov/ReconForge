@@ -23,13 +23,15 @@ from rich.text import Text
 from .config import Config
 from .core.engine import CoreEngine
 from .core.exceptions import ConfigurationError, ScopeError
-from .core.models import Asset, Finding, ScanResult, Severity
+from .core.outcomes import format_duration_ms, module_error_text, operational_errors
+from .core.models import Asset, Evidence, Finding, ScanResult, Severity
 from .core.registry import built_in_registry
 from .core.orchestrator import AssessmentOrchestrator, MODULES
 from .core.scope import ScopeManager, normalize_target
 from .http_inspector import HttpInspectionError, HttpInspectionResult, inspect_http_url
 from .integrations.nmap import NmapError, NmapIntegration
 from .modules.analysis.comparison import compare_scans
+from .modules.security.checks import attach_http_evidence
 from .modules.web.dns import resolve_authorized_target
 from .modules.web.tls import inspect_tls
 from .reporter import generate_report, write_report
@@ -277,9 +279,9 @@ def _run_maintenance(args: argparse.Namespace) -> int:
             if operational_errors:
                 result.status = "partial"
                 result.metadata["operational_errors"] = operational_errors
-            result.findings.extend(
-                finding for inspection in http_results for finding in inspection.findings
-            )
+            for inspection in http_results:
+                attach_http_evidence(result, inspection, source="web")
+                result.findings.extend(inspection.findings)
             result.metadata["http_inspections"] = [
                 {
                     "url": item.url,
@@ -366,12 +368,24 @@ def _run_maintenance(args: argparse.Namespace) -> int:
                 )
             ],
         )
+        attach_http_evidence(result, inspection, source="web", asset_id=url)
         if args.tls:
             tls_result = inspect_tls(
                 url, config.scope, timeout=min(args.timeout, 30), confirmed=True
             )
             result.metadata["tls"] = asdict(tls_result)
-            result.findings.extend(_tls_findings(tls_result))
+            tls_findings = _tls_findings(tls_result)
+            if tls_findings:
+                certificate_value = json.dumps(asdict(tls_result), sort_keys=True)
+                certificate_id = "evidence-tls-" + hashlib.sha256(
+                    certificate_value.encode()
+                ).hexdigest()[:20]
+                result.evidence.append(
+                    Evidence(certificate_id, "tls", certificate_value)
+                )
+                for finding in tls_findings:
+                    finding.evidence_ids = [certificate_id]
+            result.findings.extend(tls_findings)
             if tls_result.error:
                 result.status = "partial"
                 result.metadata.setdefault("operational_errors", []).append(
@@ -584,6 +598,7 @@ def _display_assessment(scan: ScanResult, target: str, *, no_color: bool) -> Non
         ("Scope", ", ".join(scan.targets) or "not recorded"),
         ("Started", scan.start_time or "not recorded"),
         ("Completed", scan.end_time or "not recorded"),
+        ("Total duration", format_duration_ms(scan.metadata.get("duration_ms"))),
         ("Status", scan.status),
     ):
         overview.add_row(label, value)
@@ -592,9 +607,10 @@ def _display_assessment(scan: ScanResult, target: str, *, no_color: bool) -> Non
     modules = Table(title="Module execution", header_style="cyan")
     modules.add_column("Module")
     modules.add_column("Status")
-    modules.add_column("Duration", justify="right")
+    modules.add_column("Module duration", justify="right")
     modules.add_column("Observations", justify="right")
     modules.add_column("Error", overflow="fold")
+    errors = operational_errors(scan)
     colors = {
         "completed": "green",
         "partial": "yellow",
@@ -607,9 +623,9 @@ def _display_assessment(scan: ScanResult, target: str, *, no_color: bool) -> Non
         modules.add_row(
             item.module,
             Text(item.status, style=colors.get(item.status, "white")),
-            str(item.summary.get("duration_ms", "—")),
+            format_duration_ms(item.summary.get("duration_ms")),
             str(item.summary.get("observation_count", 0)),
-            item.error,
+            module_error_text(item, errors),
         )
     console.print(modules)
 
@@ -685,8 +701,8 @@ def _display_assessment(scan: ScanResult, target: str, *, no_color: bool) -> Non
     console.print(
         Text(
             f"Overall: {scan.status} · {len({item.id for item in scan.assets})} asset(s) · "
-            f"{len(unique_services)} "
-            "open port(s)",
+            f"{len(unique_services)} open port(s) · "
+            f"{len(errors)} operational error(s)",
             style=colors.get(scan.status, "white"),
         )
     )

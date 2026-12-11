@@ -29,6 +29,7 @@ from .scope import ResolvedTarget, ScopeManager, normalize_target
 from ..http_inspector import HttpInspectionResult
 from ..integrations.nmap import NmapError, NmapUnavailableError
 from ..modules.analysis.comparison import compare_scans
+from ..modules.security.checks import attach_http_evidence
 from ..modules.web.dns import DNSInspectionResult, DNSRecord
 from ..modules.web.tls import TLSInspectionResult
 from ..reporter import generate_report, write_report
@@ -580,18 +581,10 @@ class AssessmentOrchestrator:
                     metadata={"url": payload.url},
                 )
             )
-            evidence_id, _ = self._add_observation(
-                result,
-                assessment_id,
-                name,
-                asset_id,
-                "web.http_response",
-                result.metadata["http"],
+            attach_http_evidence(
+                result, payload, source=name, asset_id=asset_id
             )
             result.findings.extend(payload.findings)
-            for finding in result.findings:
-                if not finding.evidence_ids:
-                    finding.evidence_ids.append(evidence_id)
             for technology in payload.technologies:
                 self._add_observation(
                     result,
@@ -744,8 +737,9 @@ class AssessmentOrchestrator:
     @staticmethod
     def _add_observation(result, assessment_id, module, asset_id, kind, value):
         serialized = json.dumps(value, sort_keys=True, default=str)
+        observed_at = _now()
         digest = hashlib.sha256(
-            f"{module}|{kind}|{asset_id}|{serialized}".encode()
+            f"{module}|{kind}|{asset_id}|{serialized}|{observed_at}".encode()
         ).hexdigest()[:20]
         evidence_id = f"evidence-{digest}"
         observation_id = f"observation-{digest}"
@@ -754,6 +748,7 @@ class AssessmentOrchestrator:
                 id=evidence_id,
                 source=module,
                 value=serialized,
+                collected_at=observed_at,
             )
         )
         result.observations.append(
@@ -764,6 +759,7 @@ class AssessmentOrchestrator:
                 value=value,
                 source=module,
                 evidence_ids=[evidence_id],
+                observed_at=observed_at,
             )
         )
         return evidence_id, observation_id
@@ -905,6 +901,11 @@ class AssessmentOrchestrator:
 
 
 def _merge_results(target: ScanResult, source: ScanResult) -> None:
+    evidence_by_id = {item.id: item for item in target.evidence}
+    for item in source.evidence:
+        existing = evidence_by_id.get(item.id)
+        if existing is not None and existing != item:
+            raise ValueError(f"Evidence ID collision for immutable record {item.id}")
     target.scanner = source.scanner or target.scanner
     target.args = source.args or target.args
     target.input_path = source.input_path or target.input_path

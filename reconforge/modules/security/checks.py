@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from hashlib import sha256
+import json
 from urllib.parse import urlsplit
 
-from ...core.models import Finding, Severity
+from ...core.models import Asset, Evidence, Finding, Observation, ScanResult, Severity
 from ...http_inspector import SECURITY_HEADERS
 
 
@@ -17,18 +19,8 @@ _RECOMMENDATIONS = {
     "Referrer-Policy": "Use a policy that limits cross-origin referrer disclosure, such as strict-origin-when-cross-origin.",
     "Permissions-Policy": "Explicitly restrict browser features the application does not need.",
 }
-_MISSING_HEADER_IMPACT = {
-    "Strict-Transport-Security": "Browsers may not be instructed to prefer HTTPS on later visits, increasing exposure to downgrade or interception risks.",
-    "Content-Security-Policy": "The response does not provide a browser-enforced policy to limit content sources and reduce some injection impact.",
-    "X-Content-Type-Options": "Without nosniff, browsers may infer content types differently from the declared media type.",
-    "X-Frame-Options": "No framing policy was observed; depending on application behavior, this can leave clickjacking protections to other controls.",
-    "Referrer-Policy": "The response does not specify how much referrer information browsers should disclose to other origins.",
-    "Permissions-Policy": "The response does not declare restrictions for browser features that the application may not need.",
-}
-
-
 def analyze_security_headers(url: str, headers: dict[str, str]) -> list[Finding]:
-    """Report missing and clearly weak header configurations without overclaiming."""
+    """Report only present, empty, malformed, or weakly configured headers."""
     values = {key.lower(): value.strip() for key, value in headers.items()}
     findings: list[Finding] = []
     for header in SECURITY_HEADERS:
@@ -36,16 +28,6 @@ def analyze_security_headers(url: str, headers: dict[str, str]) -> list[Finding]
         if header == "Strict-Transport-Security" and urlsplit(url).scheme.lower() != "https":
             continue
         if value is None:
-            findings.append(
-                _make_finding(
-                    url,
-                    header,
-                    f"{header} was not observed. {_MISSING_HEADER_IMPACT[header]}",
-                    Severity.INFORMATIONAL,
-                    "observed",
-                    "The header is absent from this response; whether it is required depends on the application and deployment.",
-                )
-            )
             continue
         weak_reason = _weak_header_reason(header, value)
         if weak_reason:
@@ -56,10 +38,158 @@ def analyze_security_headers(url: str, headers: dict[str, str]) -> list[Finding]
                     weak_reason,
                     Severity.LOW,
                     "potential",
-                    "Review the policy and adjust it to the application's intended security behavior.",
+                    _recommendation_for(header, weak_reason),
+                    value,
                 )
             )
     return findings
+
+
+def security_header_state(header: str, value: str | None) -> str:
+    """Classify a successful response's header as absent, empty, malformed, or weak."""
+    if value is None:
+        return "absent"
+    value = value.strip()
+    if not value:
+        return "empty"
+    reason = _weak_header_reason(header, value)
+    if not reason:
+        return "present"
+    if any(
+        marker in reason.lower()
+        for marker in ("no valid", "unexpected value", "does not use a recognized")
+    ):
+        return "malformed"
+    return "invalidly_configured"
+
+
+def attach_http_evidence(
+    scan: ScanResult,
+    inspection,
+    *,
+    source: str = "web",
+    asset_id: str | None = None,
+) -> str:
+    """Record one immutable response and link its evidence to header observations."""
+    if inspection.status_code is None or inspection.error:
+        if inspection.findings:
+            raise ValueError("HTTP findings require a successfully received response")
+        return ""
+
+    endpoint = inspection.final_url or inspection.url
+    parsed = urlsplit(endpoint)
+    hostname = parsed.hostname or endpoint
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    asset_id = asset_id or f"web:{hostname}:{port}"
+    if not any(asset.id == asset_id for asset in scan.assets):
+        scan.assets.append(
+            Asset(
+                id=asset_id,
+                address=hostname,
+                hostname=hostname,
+                asset_type="web",
+                metadata={"url": endpoint},
+            )
+        )
+
+    observed_at = datetime.now(timezone.utc).isoformat()
+    response_value = {
+        "endpoint": endpoint,
+        "response_status": inspection.status_code,
+        "headers": dict(inspection.headers),
+        "observed_at": observed_at,
+    }
+    serialized = json.dumps(response_value, sort_keys=True, separators=(",", ":"))
+    evidence_id = "evidence-http-" + sha256(serialized.encode()).hexdigest()[:20]
+    evidence = Evidence(
+        id=evidence_id,
+        source=source,
+        value=serialized,
+        collected_at=observed_at,
+    )
+    existing = next((item for item in scan.evidence if item.id == evidence_id), None)
+    if existing is not None and existing != evidence:
+        raise ValueError(f"Evidence ID collision for {evidence_id}")
+    if existing is None:
+        scan.evidence.append(evidence)
+
+    response_observation_id = f"observation-{evidence_id}"
+    if not any(
+        item.id == response_observation_id for item in scan.observations
+    ):
+        scan.observations.append(
+            Observation(
+                id=response_observation_id,
+                asset_id=asset_id,
+                kind="web.http_response",
+                value=response_value,
+                source=source,
+                evidence_ids=[evidence_id],
+                observed_at=observed_at,
+            )
+        )
+
+    values = {name.lower(): value for name, value in inspection.headers.items()}
+    header_evidence: dict[str, str] = {}
+    for header in SECURITY_HEADERS:
+        observed_value = values.get(header.lower())
+        state = (
+            "not_applicable"
+            if header == "Strict-Transport-Security"
+            and parsed.scheme.lower() != "https"
+            else security_header_state(header, observed_value)
+        )
+        observation_value = {
+            "header_name": header,
+            "observed_value": observed_value,
+            "state": state,
+            "response_status": inspection.status_code,
+            "endpoint": endpoint,
+            "observed_at": observed_at,
+        }
+        observation_id = "observation-header-" + sha256(
+            f"{evidence_id}|{header}".encode()
+        ).hexdigest()[:20]
+        if not any(item.id == observation_id for item in scan.observations):
+            scan.observations.append(
+                Observation(
+                    id=observation_id,
+                    asset_id=asset_id,
+                    kind="web.security_header",
+                    value=observation_value,
+                    source=source,
+                    evidence_ids=[evidence_id],
+                    observed_at=observed_at,
+                )
+            )
+        header_evidence[header.lower()] = evidence_id
+
+    known_headers = {header.lower() for header in SECURITY_HEADERS}
+    for finding in inspection.findings:
+        header = next(
+            (name for name in known_headers if finding.title.lower().startswith(name)),
+            None,
+        )
+        if header is None or header not in header_evidence:
+            raise ValueError(
+                f"HTTP finding {finding.id} does not identify a supporting header"
+            )
+        finding.evidence_ids = [header_evidence[header]]
+    return evidence_id
+
+
+def _recommendation_for(header: str, reason: str) -> str:
+    if "empty" in reason.lower():
+        return f"Provide a non-empty, valid {header} value appropriate to the endpoint."
+    if header == "Strict-Transport-Security" and "max-age" in reason.lower():
+        return "On HTTPS, configure a valid HSTS max-age after reviewing deployment readiness."
+    if header == "Content-Security-Policy" and "permissive" in reason.lower():
+        return "Remove unnecessary broad sources from Content-Security-Policy and validate the resulting policy."
+    if header == "X-Content-Type-Options":
+        return "Set X-Content-Type-Options to nosniff."
+    if header == "X-Frame-Options":
+        return "Use a supported framing policy, or define an appropriate CSP frame-ancestors directive."
+    return _RECOMMENDATIONS[header]
 
 
 def analyze_service_exposure(hosts) -> list[Finding]:
@@ -113,6 +243,8 @@ def analyze_service_exposure(hosts) -> list[Finding]:
 
 def _weak_header_reason(header: str, value: str) -> str:
     lower = value.lower()
+    if not value.strip():
+        return f"{header} is present but empty."
     if header == "Strict-Transport-Security":
         try:
             max_age = int(next(
@@ -150,7 +282,7 @@ def _weak_header_reason(header: str, value: str) -> str:
 
 def _make_finding(
     url: str, header: str, description: str, severity: Severity, confidence: str,
-    recommendation: str,
+    recommendation: str, observed_value: str,
 ) -> Finding:
     identifier = sha256(f"{url}|{header}|{description}".encode()).hexdigest()[:16]
     return Finding(
@@ -160,7 +292,7 @@ def _make_finding(
         severity=severity,
         category="web-headers",
         affected_asset=url,
-        evidence=f"{header}: {description}",
+        evidence=f"{header}: {observed_value}",
         recommendation=recommendation or _RECOMMENDATIONS[header],
         confidence=confidence,
     )
