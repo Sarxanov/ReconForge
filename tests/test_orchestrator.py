@@ -6,6 +6,7 @@ import pytest
 
 from reconforge.core.exceptions import ScopeError
 from reconforge.core.models import (
+    Asset,
     Evidence,
     Host,
     ModuleResult,
@@ -369,6 +370,10 @@ def test_network_history_comparison_is_persisted_and_uses_cautious_language(
     second = orchestrator.run("127.0.0.1", ["scan"], confirmed=True)
 
     comparison = second.metadata["network_comparison"]
+    assert first.metadata["network_comparison"]["available"] is False
+    assert comparison["available"] is True
+    assert comparison["previously_observed_assets"] == ["127.0.0.1"]
+    assert comparison["first_observed_assets"] == []
     assert comparison["new_open_services"] == ["127.0.0.1/tcp/443"]
     assert comparison["no_longer_observed_open_services"] == [
         "127.0.0.1/tcp/80"
@@ -387,7 +392,45 @@ def test_network_history_comparison_is_persisted_and_uses_cautious_language(
         if item.format == "markdown"
     )
     assert "Historical comparison" in markdown
+    assert "First observed assets: 0" in markdown
+    assert "Previously observed assets: 1" in markdown
     assert first.scan_id != second.scan_id
+
+
+def test_historical_comparison_requires_same_normalized_scope(tmp_path):
+    class SameTargetNetworkModule:
+        name = "network.scan"
+        version = "test"
+        description = "returns the explicitly scoped host"
+        category = "network"
+
+        def run(self, *_args, **_kwargs):
+            return ScanResult(hosts=[Host("192.0.2.10", state="up")])
+
+    database = Database(tmp_path / "history.sqlite3")
+    prior = ScanResult(
+        scan_id="prior-cidr-scope",
+        scan_type="assessment",
+        status="completed",
+        targets=["192.0.2.0/24"],
+        hosts=[Host("192.0.2.10", state="up")],
+        assets=[Asset("192.0.2.10", "192.0.2.10", asset_type="host")],
+        module_results=[ModuleResult("scan", "completed")],
+    )
+    database.save_scan(prior)
+    orchestrator = AssessmentOrchestrator(
+        database, tmp_path / "reports", registry=_registry(SameTargetNetworkModule())
+    )
+
+    result = orchestrator.run("192.0.2.10", ["scan"], confirmed=True)
+
+    assert result.metadata["network_comparison"]["available"] is False
+    assert "same normalized scope" in result.metadata["network_comparison"]["reason"]
+    assert "New hosts observed: 0" not in next(
+        Path(item.path).read_text(encoding="utf-8")
+        for item in result.report_metadata
+        if item.format == "markdown"
+    )
 
 
 def test_https_assessment_target_persists_without_query_values(tmp_path):

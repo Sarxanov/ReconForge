@@ -350,11 +350,12 @@ def inspect_http_url(
     result.present_security_headers = [
         header for header in SECURITY_HEADERS if header.lower() in lower_headers
     ]
-    result.missing_security_headers = [
-        header
-        for header in SECURITY_HEADERS
-        if header not in result.present_security_headers
-    ]
+    if result.status_code is not None and result.status_code < 400:
+        result.missing_security_headers = [
+            header
+            for header in SECURITY_HEADERS
+            if header not in result.present_security_headers
+        ]
     result.technologies = identify_technologies(result.headers, response.body)
     result.page_metadata = extract_page_metadata(result.headers, response.body)
     if "html" in result.content_type.lower():
@@ -367,7 +368,11 @@ def inspect_http_url(
         )
     from .modules.security.checks import analyze_security_headers
 
-    result.findings = analyze_security_headers(result.final_url or url, result.headers)
+    result.findings = analyze_security_headers(
+        result.final_url or url,
+        result.headers,
+        response_status=result.status_code,
+    )
     return result
 
 
@@ -452,11 +457,13 @@ def _fetch_chain(
 
 
 def _cookie_metadata(headers) -> list[dict[str, object]]:
-    """Extract cookie security attributes without retaining names or values."""
+    """Extract cookie names and security attributes without retaining values."""
     cookies = []
     for key, value in headers:
         if key.lower() != "set-cookie" or len(cookies) >= MAX_COOKIE_HEADERS:
             continue
+        cookie_pair = value.split(";", 1)[0].strip()
+        cookie_name = cookie_pair.split("=", 1)[0].strip()[:128]
         attributes = {}
         for item in value.split(";")[1:]:
             key_value = item.strip().split("=", 1)
@@ -468,9 +475,14 @@ def _cookie_metadata(headers) -> list[dict[str, object]]:
         same_site = attributes.get("samesite", "")
         cookies.append(
             {
+                "name": cookie_name,
                 "secure": "secure" in attributes,
                 "httponly": "httponly" in attributes,
                 "samesite": same_site[:32].lower() or None,
+                "path": attributes.get("path", "")[:256] or None,
+                "domain": attributes.get("domain", "")[:256] or None,
+                "max_age": attributes.get("max-age", "")[:32] or None,
+                "expires": attributes.get("expires", "")[:64] or None,
             }
         )
     return cookies

@@ -23,7 +23,13 @@ from rich.text import Text
 from .config import Config
 from .core.engine import CoreEngine
 from .core.exceptions import ConfigurationError, ScopeError
-from .core.outcomes import format_duration_ms, module_error_text, operational_errors
+from .core.outcomes import (
+    format_duration_ms,
+    module_error_text,
+    module_status_description,
+    operational_errors,
+)
+from .core.observation_details import format_observation_details
 from .core.models import Asset, Evidence, Finding, ScanResult, Severity
 from .core.registry import built_in_registry
 from .core.orchestrator import AssessmentOrchestrator, MODULES
@@ -607,6 +613,7 @@ def _display_assessment(scan: ScanResult, target: str, *, no_color: bool) -> Non
     modules = Table(title="Module execution", header_style="cyan")
     modules.add_column("Module")
     modules.add_column("Status")
+    modules.add_column("Coverage", overflow="fold")
     modules.add_column("Module duration", justify="right")
     modules.add_column("Observations", justify="right")
     modules.add_column("Error", overflow="fold")
@@ -623,6 +630,7 @@ def _display_assessment(scan: ScanResult, target: str, *, no_color: bool) -> Non
         modules.add_row(
             item.module,
             Text(item.status, style=colors.get(item.status, "white")),
+            module_status_description(item.status),
             format_duration_ms(item.summary.get("duration_ms")),
             str(item.summary.get("observation_count", 0)),
             module_error_text(item, errors),
@@ -662,6 +670,51 @@ def _display_assessment(scan: ScanResult, target: str, *, no_color: bool) -> Non
         )
     if ports.row_count:
         console.print(ports)
+
+    if scan.observations:
+        evidence_ids = {item.id for item in scan.evidence}
+        console.print(Text("Evidence and provenance", style="bold cyan"))
+        for item in scan.observations[:500]:
+            references = ", ".join(
+                identifier
+                for identifier in item.evidence_ids
+                if identifier in evidence_ids
+            ) or "none recorded"
+            console.print(
+                Text(
+                    f"{item.kind} · asset: {item.asset_id} · "
+                    f"{format_observation_details(item)} · source: {item.source} · "
+                    f"evidence: {references}"
+                ),
+                soft_wrap=True,
+            )
+        if len(scan.observations) > 500:
+            console.print(
+                f"{len(scan.observations) - 500} additional observations omitted."
+            )
+
+    comparison = scan.metadata.get("network_comparison")
+    if isinstance(comparison, dict):
+        if comparison.get("available") is False:
+            console.print(
+                "Historical comparison unavailable: "
+                + str(comparison.get("reason") or "no comparable assessment")
+            )
+        else:
+            history = Table(title="Historical network comparison", header_style="cyan")
+            history.add_column("Observation")
+            history.add_column("Count", justify="right")
+            for label, key, fallback in (
+                ("First observed assets", "first_observed_assets", []),
+                ("Previously observed assets", "previously_observed_assets", []),
+                ("Re-observed after an interval", "reobserved_assets", []),
+                ("Newly observed assets", "newly_observed_assets", comparison.get("new_assets", [])),
+                ("Assets no longer observed", "no_longer_observed_assets", []),
+                ("New services", "new_open_services", []),
+                ("Services no longer observed", "no_longer_observed_open_services", []),
+            ):
+                history.add_row(label, str(len(comparison.get(key, fallback))))
+            console.print(history)
 
     web_items = scan.metadata.get("http_inspections", [])
     if not web_items and isinstance(scan.metadata.get("http"), dict):

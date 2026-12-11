@@ -9,7 +9,13 @@ from pathlib import Path
 from typing import Iterable
 from xml.sax.saxutils import escape
 
-from .core.outcomes import format_duration_ms, module_error_text, operational_errors
+from .core.outcomes import (
+    format_duration_ms,
+    module_error_text,
+    module_status_description,
+    operational_errors,
+)
+from .core.observation_details import format_observation_details
 from .http_inspector import HttpInspectionResult
 from .nmap_parser import ScanResult
 
@@ -18,6 +24,11 @@ def _cell(value: object) -> str:
     return escape(
         str(value).replace("|", "\\|").replace("`", "\\`").replace("\n", " ")
     )
+
+
+def _reason(value: object) -> str:
+    """Render a sentence fragment without duplicating trailing punctuation."""
+    return _cell(value).strip().rstrip(".!?")
 
 
 def generate_report(
@@ -142,28 +153,52 @@ def generate_report(
     comparison = scan.metadata.get("network_comparison")
     if isinstance(comparison, dict):
         lines.extend(["", "### Historical comparison", ""])
-        lines.append(
-            f"- New hosts observed: {len(comparison.get('new_assets', []))}"
-        )
-        lines.append(
-            f"- Hosts no longer observed: {len(comparison.get('no_longer_observed_assets', []))}"
-        )
-        lines.append(
-            f"- New services observed: {len(comparison.get('new_open_services', []))}"
-        )
-        lines.append(
-            f"- Services no longer observed: {len(comparison.get('no_longer_observed_open_services', []))}"
-        )
-        lines.append(
-            _cell(
-                comparison.get(
-                    "asset_absence_note",
-                    "Missing assets are described as not observed, not removed.",
+        if comparison.get("available") is False:
+            lines.append(
+                f"Comparison unavailable: {_reason(comparison.get('reason') or 'no comparable assessment') }."
+            )
+        else:
+            lines.append(
+                f"- First observed assets: {len(comparison.get('first_observed_assets', []))}"
+            )
+            lines.append(
+                f"- Previously observed assets: {len(comparison.get('previously_observed_assets', []))}"
+            )
+            lines.append(
+                f"- Re-observed after an interval: {len(comparison.get('reobserved_assets', []))}"
+            )
+            lines.append(
+                f"- Newly observed since the previous assessment: "
+                f"{len(comparison.get('newly_observed_assets', comparison.get('new_assets', [])))}"
+            )
+            lines.append(
+                f"- Assets no longer observed: {len(comparison.get('no_longer_observed_assets', []))}"
+            )
+            lines.append(
+                f"- New services observed: {len(comparison.get('new_open_services', []))}"
+            )
+            lines.append(
+                f"- Services no longer observed: {len(comparison.get('no_longer_observed_open_services', []))}"
+            )
+            lines.append(
+                _cell(
+                    comparison.get(
+                        "asset_absence_note",
+                        "Missing assets are described as not observed, not removed.",
+                    )
                 )
             )
+            if comparison.get("finding_absence_note"):
+                lines.append(_cell(comparison["finding_absence_note"]))
+    elif any(item.module == "scan" for item in scan.module_results):
+        lines.extend(
+            [
+                "",
+                "### Historical comparison",
+                "",
+                "Comparison unavailable: no comparable prior network assessment was recorded.",
+            ]
         )
-        if comparison.get("finding_absence_note"):
-            lines.append(_cell(comparison["finding_absence_note"]))
     lines.extend(["", "## 6. Open Ports and Services", ""])
     if open_ports:
         lines.extend(
@@ -218,7 +253,7 @@ def generate_report(
             lines.append(
                 f"No endpoint result is available: module status "
                 f"**{_cell(web_module.status)}**"
-                + (f" — {_cell(web_module.error)}" if web_module.error else "")
+                + (f" — {_reason(web_module.error)}" if web_module.error else "")
                 + "."
             )
         else:
@@ -254,7 +289,7 @@ def generate_report(
         if dns_module:
             lines.append(
                 f"No forward DNS record data: module status **{_cell(dns_module.status)}**"
-                + (f" — {_cell(dns_module.error)}" if dns_module.error else "")
+                + (f" — {_reason(dns_module.error)}" if dns_module.error else "")
                 + "."
             )
         else:
@@ -281,7 +316,7 @@ def generate_report(
             lines.append(
                 f"No TLS endpoint result is available: module status "
                 f"**{_cell(tls_module.status)}**"
-                + (f" — {_cell(tls_module.error)}" if tls_module.error else "")
+                + (f" — {_reason(tls_module.error)}" if tls_module.error else "")
                 + "."
             )
         else:
@@ -355,16 +390,22 @@ def generate_report(
     for module in scan.module_results:
         if module.status in {"partial", "failed"}:
             limitations.append(
-                f"**{module.module}** did not complete all requested checks; see "
+                f"**{module.module}**: {module_status_description(module.status)} "
+                "See "
                 "Module Execution for its operational error details."
             )
         elif module.status == "skipped":
             limitations.append(
-                f"**{module.module}** was skipped, so its checks were not performed."
+                f"**{module.module}**: {module_status_description(module.status)}"
             )
         elif module.status == "unavailable":
             limitations.append(
-                f"**{module.module}** is unavailable in this release; its checks were not performed."
+                f"**{module.module}**: {module_status_description(module.status)}"
+            )
+        elif module.status == "not_applicable":
+            limitations.append(
+                f"**{module.module}**: {module_status_description(module.status)} "
+                "This is not an execution failure."
             )
     if limitations:
         lines.extend(f"- {_cell(item)}" for item in dict.fromkeys(limitations))
@@ -385,18 +426,7 @@ def generate_report(
                 for identifier in observation.evidence_ids
                 if identifier in evidence_by_id
             ]
-            details = ""
-            if observation.kind == "web.security_header":
-                value = observation.value
-                details = "; ".join(
-                    (
-                        f"Header: {value.get('header_name', 'unknown')}",
-                        f"State: {value.get('state', 'unknown')}",
-                        f"Value: {value.get('observed_value')!r}",
-                        f"HTTP status: {value.get('response_status', 'unknown')}",
-                        f"Endpoint: {value.get('endpoint', 'unknown')}",
-                    )
-                )
+            details = format_observation_details(observation)
             lines.append(
                 "| "
                 + " | ".join(
@@ -404,7 +434,7 @@ def generate_report(
                     for value in (
                         observation.kind,
                         observation.asset_id,
-                        details or "—",
+                        details,
                         observation.source,
                         ", ".join(refs) or "no evidence reference",
                         observation.observed_at,

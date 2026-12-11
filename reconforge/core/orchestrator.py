@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
+from ipaddress import ip_network
 import json
 import logging
 import math
@@ -347,13 +348,13 @@ class AssessmentOrchestrator:
         scan_result = next(
             (item for item in assessment.module_results if item.module == "scan"), None
         )
-        if scan_result and scan_result.status in {"completed", "partial"}:
-            self._add_network_history(assessment)
         assessment.end_time = _now()
         assessment.metadata["duration_ms"] = _elapsed_ms(
             assessment.start_time, assessment.end_time
         )
         self._stamp_assets(assessment)
+        if scan_result and scan_result.status in {"completed", "partial"}:
+            self._add_network_history(assessment)
         report_status = self._generate_reports(assessment)
         assessment.module_results.append(report_status)
         if report_status.status != "completed" and assessment.status == "completed":
@@ -585,23 +586,31 @@ class AssessmentOrchestrator:
                 result, payload, source=name, asset_id=asset_id
             )
             result.findings.extend(payload.findings)
+            endpoint = payload.final_url or payload.url
             for technology in payload.technologies:
+                details = {
+                    **technology,
+                    "endpoint": technology.get("endpoint") or endpoint,
+                    "detection_source": technology.get("detection_source")
+                    or technology.get("evidence"),
+                }
                 self._add_observation(
                     result,
                     assessment_id,
                     name,
                     asset_id,
                     "web.technology_hint",
-                    technology,
+                    details,
                 )
             for cookie in payload.cookies:
+                details = {**cookie, "endpoint": endpoint}
                 self._add_observation(
                     result,
                     assessment_id,
                     name,
                     asset_id,
                     "web.cookie_attributes",
-                    cookie,
+                    details,
                 )
             return result
         if name == "dns" and isinstance(payload, list):
@@ -766,7 +775,20 @@ class AssessmentOrchestrator:
 
     def _add_network_history(self, assessment: ScanResult) -> None:
         previous = self._previous_network_assessment(assessment)
+        scan_result = next(
+            (item for item in assessment.module_results if item.module == "scan"), None
+        )
         if previous is None:
+            reason = "No prior completed network assessment with the same normalized scope."
+            assessment.metadata["network_comparison"] = {
+                "available": False,
+                "reason": reason,
+            }
+            if scan_result is not None:
+                scan_result.summary["historical_comparison"] = {
+                    "available": False,
+                    "reason": reason,
+                }
             return
         current_network = ScanResult(
             hosts=assessment.hosts,
@@ -780,11 +802,13 @@ class AssessmentOrchestrator:
         )
         comparison = compare_scans(previous_network, current_network)
         assessment.metadata["network_comparison"] = comparison
-        scan_result = next(
-            (item for item in assessment.module_results if item.module == "scan"), None
-        )
         if scan_result is not None:
-            scan_result.summary["historical_changes"] = {
+            scan_result.summary["historical_comparison"] = {
+                "available": True,
+                "first_observed_assets": len(comparison["first_observed_assets"]),
+                "previously_observed_assets": len(
+                    comparison["previously_observed_assets"]
+                ),
                 "new_hosts": len(comparison["new_assets"]),
                 "new_services": len(comparison["new_open_services"]),
                 "changed_services": len(comparison["changed_service_metadata"]),
@@ -794,25 +818,16 @@ class AssessmentOrchestrator:
     def _previous_network_assessment(
         self, assessment: ScanResult
     ) -> ScanResult | None:
-        current_addresses = {
-            assessment.targets[0],
-            *assessment.metadata.get("resolved_targets", {}).get(
-                assessment.targets[0], []
-            ),
-        } if assessment.targets else set()
+        current_scope = _normalized_scope(assessment.targets)
+        if not current_scope:
+            return None
         for item in self.database.list_scans():
             if item["scan_id"] == assessment.scan_id:
                 continue
-            if not current_addresses.intersection(item["targets"]):
+            if _normalized_scope(item["targets"]) != current_scope:
                 continue
             previous = self.database.get_scan(item["scan_id"])
-            if previous.scan_type == "nmap" and previous.hosts:
-                return previous
-            if any(
-                module.module == "scan"
-                and module.status in {"completed", "partial"}
-                for module in previous.module_results
-            ):
+            if _is_network_assessment(previous):
                 return previous
         return None
 
@@ -873,31 +888,41 @@ class AssessmentOrchestrator:
         return errors
 
     def _stamp_assets(self, assessment: ScanResult) -> None:
+        scope = _normalized_scope(assessment.targets)
         previous_by_id = {}
         for item in self.database.list_scans():
             if item["scan_id"] == assessment.scan_id:
                 continue
-            previous = self.database.get_scan(item["scan_id"])
-            if not set(previous.targets).intersection(assessment.targets):
+            if _normalized_scope(item["targets"]) != scope:
                 continue
-            previous_by_id.update(
-                {
-                    asset.id: asset.first_seen
-                    for asset in previous.assets
-                    if asset.first_seen
-                }
-            )
-            if previous_by_id:
-                break
+            previous = self.database.get_scan(item["scan_id"])
+            if not _is_network_assessment(previous):
+                continue
+            for asset in previous.assets:
+                previous_by_id.setdefault(
+                    (asset.asset_type, asset.id),
+                    asset.first_seen or previous.start_time,
+                )
         assets_by_id = {asset.id: asset for asset in assessment.assets}
         assessment.assets[:] = list(assets_by_id.values())
         for asset in assessment.assets:
             asset.first_seen = (
                 asset.first_seen
-                or previous_by_id.get(asset.id)
+                or previous_by_id.get((asset.asset_type, asset.id))
                 or assessment.start_time
             )
             asset.last_seen = assessment.end_time
+
+
+def _is_network_assessment(result: ScanResult) -> bool:
+    if result.status not in {"completed", "partial"}:
+        return False
+    if result.scan_type in {"nmap", "nmap-import"}:
+        return bool(result.hosts)
+    return any(
+        module.module == "scan" and module.status in {"completed", "partial"}
+        for module in result.module_results
+    )
 
 
 def _merge_results(target: ScanResult, source: ScanResult) -> None:
@@ -1075,6 +1100,20 @@ def _is_ip(value: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _normalized_scope(targets: Iterable[str]) -> tuple[str, ...]:
+    normalized = []
+    for target in targets:
+        try:
+            identity = str(ip_network(target, strict=True))
+        except ValueError:
+            try:
+                identity = normalize_target(target).canonical
+            except ScopeError:
+                identity = target.strip().casefold().rstrip(".")
+        normalized.append(identity)
+    return tuple(sorted(set(normalized)))
 
 
 def _add_network_observations(result: ScanResult) -> None:
