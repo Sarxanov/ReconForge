@@ -5,7 +5,13 @@ from __future__ import annotations
 from .models import ScanResult
 
 
-_NON_ERROR_STATUSES = {"skipped", "not_applicable", "unavailable"}
+_NON_ERROR_STATUSES = {
+    "skipped",
+    "not_applicable",
+    "unavailable",
+    "awaiting_approval",
+    "denied",
+}
 _STATUS_DESCRIPTIONS = {
     "completed": "Applicable checks completed.",
     "partial": "Some applicable checks were incomplete.",
@@ -13,12 +19,44 @@ _STATUS_DESCRIPTIONS = {
     "skipped": "Intentionally not executed.",
     "not_applicable": "Does not apply to this target.",
     "unavailable": "Not provided in this release.",
+    "awaiting_approval": "Waiting for explicit approval; not executed.",
+    "denied": "Explicitly denied; the dependency was not executed.",
 }
 
 
 def module_status_description(status: str) -> str:
     """Describe module coverage without conflating state with operational error."""
     return _STATUS_DESCRIPTIONS.get(status, "Status not recognized.")
+
+
+def assessment_status(
+    module_results,
+    selected_modules,
+    *,
+    denied_dependencies=(),
+) -> str:
+    """Classify assessment completeness separately from operational errors."""
+    selected = set(selected_modules)
+    statuses = {
+        item.status
+        for item in module_results
+        if item.module in selected
+    }
+    if not statuses:
+        return "partial"
+    if denied_dependencies or statuses & {
+        "partial",
+        "skipped",
+        "unavailable",
+        "awaiting_approval",
+        "denied",
+    }:
+        return "partial"
+    if statuses <= {"completed", "not_applicable"}:
+        return "completed"
+    if "failed" in statuses and statuses <= {"failed", "not_applicable"}:
+        return "failed"
+    return "partial"
 
 
 def operational_errors(scan: ScanResult) -> list[dict[str, str]]:
@@ -78,12 +116,14 @@ def operational_errors(scan: ScanResult) -> list[dict[str, str]]:
 
 def module_error_text(module, errors: list[dict[str, str]]) -> str:
     """Return errors for a module without turning state explanations into errors."""
+    if module.status in _NON_ERROR_STATUSES:
+        return ""
     messages = [
         item["error"]
         for item in errors
         if item["component"] == module.module and item["error"]
     ]
-    if module.error and module.status not in _NON_ERROR_STATUSES:
+    if module.error:
         messages.extend(module.error.split("; "))
     if module.status == "failed" and not messages:
         messages.append("Module failed without an error message.")
