@@ -49,11 +49,31 @@ With a selected network scan, TLS endpoints are selected only from validated
 open services identified as HTTPS/TLS. For bare targets without network
 discovery, explicitly selecting `-tls` checks the bounded default HTTPS endpoint.
 
-## Not yet implemented
+## `osint`
 
-`-osint`, `-vuln`, and `-map` have no registered provider/engine in this phase.
-The orchestrator records these selections as `unavailable`; it does not return
-fabricated observations or findings.
+`-osint` runs passive built-in provider adapters and records provider status,
+collection method, source, timestamp, confidence, and scope classification.
+Providers never trigger active assessment of discovered assets.
+
+## `vuln`
+
+`-vuln` performs conservative public NVD keyword/version enrichment. A version
+match is reported as a potential intelligence match, never as confirmed
+vulnerability. It requires explicit technology and normalized version evidence.
+Provider failures are reported as partial/provider failures, not invented
+findings.
+
+Selecting `-vuln` without `-web` requires an explicit ASK dependency approval
+for the WEB module. `--approve-dependencies` approves it; `--non-interactive`
+or a non-TTY session denies it safely. The original selection remains unchanged
+and the report distinguishes selected from approved modules.
+
+## `map`
+
+`-map` consumes only normalized assets and evidence-backed relationships. It
+exports graph nodes and relationships in JSON and renders a self-contained,
+interactive HTML graph with node/relationship filtering and search. MAP never
+discovers or actively assesses assets.
 
 ## Security checks
 

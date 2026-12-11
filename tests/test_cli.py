@@ -17,7 +17,7 @@ def test_version_and_python_module_help(capsys):
         main(["--version"])
     except SystemExit as exc:
         assert exc.code == 0
-    assert "3.0.1" in capsys.readouterr().out
+    assert "3.1.0" in capsys.readouterr().out
     assert main([]) == 0
     assert "reconforge" in capsys.readouterr().out
 
@@ -299,9 +299,9 @@ def test_confirmation_option_is_removed_and_assessment_does_not_prompt(
             "--output-dir",
             str(tmp_path / "reports"),
         ]
-    ) == 1
+    ) == 0
     output = capsys.readouterr().out
-    assert "unavailable" in output
+    assert "completed" in output
     assert "Proceed?" not in output
     assert "\x1b[" not in output
 
@@ -466,9 +466,9 @@ def test_new_cli_uses_only_general_optional_configuration(tmp_path, capsys):
             "--config",
             str(preferences),
         ]
-    ) == 1
+    ) == 0
     output = capsys.readouterr().out
     assert "osint" in output
-    assert "unavailable" in output.lower()
+    assert "completed" in output.lower()
     assert (tmp_path / "configured-reports").is_dir()
     assert (tmp_path / "configured-history.sqlite3").is_file()
