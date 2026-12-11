@@ -24,7 +24,7 @@ def test_version_and_python_module_help(capsys):
 
 def test_configuration_cli_workflow(tmp_path, capsys):
     path = tmp_path / "config.ini"
-    assert main(["--config", str(path), "config", "init"]) == 0
+    assert main([f"--config={path}", "config", "init"]) == 0
     assert path.exists()
     assert main(["--config", str(path), "config", "validate"]) == 0
     assert "valid" in capsys.readouterr().out

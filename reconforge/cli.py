@@ -538,6 +538,9 @@ def _is_maintenance_invocation(argv: list[str]) -> bool:
         if item == "--config":
             index += 2
             continue
+        if item.startswith("--config="):
+            index += 1
+            continue
         if item in {"-v", "--verbose", "-q", "--quiet", "--no-color"}:
             index += 1
             continue
