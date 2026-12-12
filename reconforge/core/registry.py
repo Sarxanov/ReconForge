@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import re
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 
@@ -226,13 +226,13 @@ class ModuleRegistry:
 
 def built_in_registry(config=None) -> ModuleRegistry:
     """Build the trusted module registry without scanning plugin directories."""
+    from ..http_inspector import WebInspector
+    from ..modules.map.module import MAPModule
     from ..modules.network.scanner import NetworkScanner
-    from ..modules.web.dns import DNSResolver
-    from ..modules.web.inspector import WebInspector
-    from ..modules.web.tls import TLSInspector
     from ..modules.osint.module import OSINTModule
     from ..modules.vuln.module import VULNModule
-    from ..modules.map.module import MAPModule
+    from ..modules.web.dns import DNSResolver
+    from ..modules.web.tls import TLSInspector
 
     registry = ModuleRegistry()
     network_enabled = getattr(config, "network_enabled", True)
@@ -299,7 +299,7 @@ def built_in_registry(config=None) -> ModuleRegistry:
             supported_targets=("hostname", "ipv4", "ipv6"),
             provided_outputs=("osint_observations", "provider_status"),
             execution_mode="passive",
-            default_timeout=10,
+            default_timeout=30,
         ),
         aliases=("osint",),
     )

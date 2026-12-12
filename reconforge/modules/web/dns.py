@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import math
 import time
+from dataclasses import dataclass, field
 
 from ...core.exceptions import ScopeError
 from ...core.scope import ScopeManager
@@ -140,7 +140,7 @@ class DNSResolver:
             except dns.resolver.NoNameservers as exc:
                 result.query_status[record_type] = "servfail"
                 result.errors.append(f"{record_type}: resolver failed: {exc}")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 result.query_status[record_type] = "error"
                 result.errors.append(
                     f"{record_type}: {exc.__class__.__name__}: {exc}"

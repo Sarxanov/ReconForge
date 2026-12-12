@@ -68,5 +68,5 @@ class MAPModule:
             )
         return MAPInspectionResult(
             graph=AssetGraph(nodes=nodes, relationships=relationships),
-            status="completed",
+            status="completed" if nodes else "no_data",
         )

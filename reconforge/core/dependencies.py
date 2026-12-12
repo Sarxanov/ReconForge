@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import re
-from typing import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 
+from .exceptions import ScopeError
 from .models import Asset, ScanResult
 from .registry import EvidenceRequirement, ModuleEntry, ModuleRegistry
 from .scope import ScopeManager, normalize_target
@@ -103,9 +104,14 @@ class DependencyResolver:
     ) -> list[DependencyRequest]:
         """Return unresolved dependency edges for compatibility and inspection."""
         requests: list[DependencyRequest] = []
+
+        def record_request(request: DependencyRequest) -> bool:
+            requests.append(request)
+            return False
+
         inspector = DependencyResolver(
             self.registry,
-            approver=lambda request: requests.append(request) or False,
+            approver=record_request,
         )
         inspector.plan(
             selected,
@@ -350,12 +356,10 @@ class DependencyResolver:
                 for name in order
                 if name in planned
                 and not (
-                    set(
-                        (
-                            *self.registry.get(name).metadata.dependencies,
-                            *self.registry.get(name).metadata.execution_after,
-                        )
-                    )
+                    {
+                        *self.registry.get(name).metadata.dependencies,
+                        *self.registry.get(name).metadata.execution_after,
+                    }
                     & planned
                 )
             ]
@@ -594,6 +598,6 @@ def _asset_matches_target(
             scope.validate_url(asset_url)
         else:
             scope.validate_target(identity, resolve=False)
-    except Exception:
+    except (ScopeError, ValueError):
         return False
     return True

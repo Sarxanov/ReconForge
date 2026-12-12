@@ -3,8 +3,11 @@ from pathlib import Path
 
 import pytest
 
-from reconforge.nmap_parser import NmapParseError, parse_nmap_xml
-
+from reconforge.nmap_parser import (
+    NmapParseError,
+    parse_nmap_xml,
+    parse_nmap_xml_content,
+)
 
 FIXTURE = Path(__file__).parent / "fixtures" / "sample_scan.xml"
 
@@ -47,6 +50,17 @@ def test_empty_scan_is_valid(tmp_path):
     path = tmp_path / "empty.xml"
     path.write_text("<nmaprun/>")
     assert parse_nmap_xml(path).hosts == []
+
+
+def test_entity_declarations_are_rejected_but_doctype_is_allowed():
+    with pytest.raises(NmapParseError, match="entity declarations"):
+        parse_nmap_xml_content(
+            '<!DOCTYPE nmaprun [<!ENTITY value "x">]><nmaprun/>'
+        )
+    result = parse_nmap_xml_content(
+        '<!DOCTYPE nmaprun><nmaprun><host/></nmaprun>'
+    )
+    assert len(result.hosts) == 1
 
 
 def test_invalid_port_and_service_confidence_are_not_misclassified(tmp_path):

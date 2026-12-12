@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from hashlib import sha256
-import json
 from urllib.parse import urlsplit
 
 from ...core.models import Asset, Evidence, Finding, Observation, ScanResult, Severity
 from ...http_inspector import SECURITY_HEADERS
-
 
 _RECOMMENDATIONS = {
     "Strict-Transport-Security": "For HTTPS sites, configure an appropriate max-age and consider includeSubDomains after validating subdomain readiness.",
@@ -185,15 +184,15 @@ def attach_http_evidence(
 
     known_headers = {header.lower() for header in SECURITY_HEADERS}
     for finding in inspection.findings:
-        header = next(
+        finding_header = next(
             (name for name in known_headers if finding.title.lower().startswith(name)),
             None,
         )
-        if header is None or header not in header_evidence:
+        if finding_header is None or finding_header not in header_evidence:
             raise ValueError(
                 f"HTTP finding {finding.id} does not identify a supporting header"
             )
-        finding.evidence_ids = [header_evidence[header]]
+        finding.evidence_ids = [header_evidence[finding_header]]
     return evidence_id
 
 

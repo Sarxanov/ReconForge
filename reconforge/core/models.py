@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import uuid
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
-import json
-import uuid
 
 
 class Severity(str, Enum):
@@ -171,6 +171,7 @@ class ModuleResult:
             "unavailable",
             "awaiting_approval",
             "denied",
+            "no_data",
         }:
             raise ValueError(f"Unsupported module result status: {self.status}")
 
@@ -186,7 +187,7 @@ class ReportMetadata:
     )
 
     def __post_init__(self) -> None:
-        if self.format not in {"markdown", "html", "json"} or not self.path.strip():
+        if self.format not in {"markdown", "html", "json", "sarif", "csv"} or not self.path.strip():
             raise ValueError("Report metadata requires a supported format and path")
 
 
@@ -246,7 +247,7 @@ class ScanResult:
         return json.dumps(self.to_dict(), indent=indent, sort_keys=True)
 
     @classmethod
-    def from_dict(cls, value: dict[str, Any]) -> "ScanResult":
+    def from_dict(cls, value: dict[str, Any]) -> ScanResult:
         """Rehydrate a result saved by ReconForge."""
         hosts = [
             Host(
@@ -308,7 +309,7 @@ def _json_value(value: Any) -> Any:
         return value.value
     if isinstance(value, datetime):
         return value.astimezone(timezone.utc).isoformat()
-    if is_dataclass(value):
+    if is_dataclass(value) and not isinstance(value, type):
         return {key: _json_value(item) for key, item in asdict(value).items()}
     if isinstance(value, dict):
         return {str(key): _json_value(item) for key, item in value.items()}

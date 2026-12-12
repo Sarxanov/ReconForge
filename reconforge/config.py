@@ -9,7 +9,6 @@ from pathlib import Path
 from .core.exceptions import ConfigurationError
 from .core.scope import ScopeManager
 
-
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "reconforge" / "config.ini"
 DEFAULT_TARGETS = ("127.0.0.1",)
 
@@ -50,7 +49,7 @@ class Config:
         return self._scope
 
     @classmethod
-    def load(cls, path: str | Path | None = None) -> "Config":
+    def load(cls, path: str | Path | None = None) -> Config:
         config_path = Path(path).expanduser() if path else DEFAULT_CONFIG_PATH
         parser = configparser.ConfigParser()
         if not config_path.exists():

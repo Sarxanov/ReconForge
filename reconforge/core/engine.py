@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .models import Asset, ScanResult
-from .registry import built_in_registry
 from ..config import Config
 from ..integrations.nmap import NmapError
-from .scope import ResolvedTarget
 from ..modules.security.checks import analyze_service_exposure
 from ..nmap_parser import parse_nmap_xml
 from ..storage.database import Database
+from .models import Asset, ScanResult
+from .registry import built_in_registry
+from .scope import ResolvedTarget
 
 
 class CoreEngine:
@@ -34,7 +35,7 @@ class CoreEngine:
 
     def scan_network(
         self,
-        targets: list[str | ResolvedTarget],
+        targets: Sequence[str | ResolvedTarget],
         *,
         confirmed: bool = False,
         timeout: float = 600.0,

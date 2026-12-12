@@ -49,11 +49,11 @@ With a selected network scan, TLS endpoints are selected only from validated
 open services identified as HTTPS/TLS. For bare targets without network
 discovery, explicitly selecting `-tls` checks the bounded default HTTPS endpoint.
 
-## `osint`
+## `osint` (experimental)
 
-`-osint` runs passive built-in provider adapters and records provider status,
-collection method, source, timestamp, confidence, and scope classification.
-Providers never trigger active assessment of discovered assets.
+`-osint` runs the experimental built-in provider adapter. The current adapter
+does not perform active public-source collection and reports `no_data` rather
+than claiming completed OSINT work.
 
 ## `vuln`
 

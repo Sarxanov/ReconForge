@@ -6,14 +6,14 @@ from dataclasses import dataclass, field
 
 from ...core.exceptions import ScopeError
 from ...core.scope import ScopeManager
-from .provider import OSINTProviderResult, PublicDNSProvider
+from .provider import CrtShProvider, OSINTProviderResult
 
 
 @dataclass
 class OSINTInspectionResult:
     target: str
     providers: list[OSINTProviderResult] = field(default_factory=list)
-    status: str = "completed"
+    status: str = "no_data"
 
     @property
     def error(self) -> str:
@@ -28,11 +28,11 @@ class OSINTInspectionResult:
 class OSINTModule:
     name = "osint.public"
     version = "3.1"
-    description = "Passive public-source intelligence with provenance and scope classification."
+    description = "Passive certificate-transparency collection without active target probing."
     category = "osint"
 
     def __init__(self, providers=None) -> None:
-        self.providers = list(providers or (PublicDNSProvider(),))
+        self.providers = list(providers or (CrtShProvider(),))
 
     def run(
         self,
@@ -49,7 +49,7 @@ class OSINTModule:
         for provider in self.providers:
             try:
                 providers.append(provider.run(canonical))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 providers.append(
                     OSINTProviderResult(
                         provider=getattr(provider, "name", provider.__class__.__name__),
@@ -57,7 +57,10 @@ class OSINTModule:
                         errors=[str(exc) or exc.__class__.__name__],
                     )
                 )
-        status = "partial" if any(
-            provider.status not in {"available", "completed"} for provider in providers
-        ) else "completed"
+        failed = any(
+            provider.status not in {"available", "completed"}
+            for provider in providers
+        )
+        has_observations = any(provider.observations for provider in providers)
+        status = "no_data" if failed or not has_observations else "completed"
         return OSINTInspectionResult(target=canonical, providers=providers, status=status)

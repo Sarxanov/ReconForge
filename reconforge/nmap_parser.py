@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import hashlib
 import json
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
-import xml.etree.ElementTree as ET
+from xml.etree.ElementTree import Element
+
+from defusedxml import ElementTree as ET
+from defusedxml.common import DefusedXmlException
 
 from .core.models import (
     Evidence,
@@ -27,8 +29,13 @@ class NmapParseError(ValueError):
 MAX_NMAP_XML_BYTES = 10 * 1024 * 1024
 
 
-def _attribute(element: Optional[ET.Element], name: str) -> str:
+def _attribute(element: Element | None, name: str) -> str:
     return element.get(name, "") if element is not None else ""
+
+
+def _reject_entity_declarations(content: bytes) -> None:
+    if b"<!ENTITY" in content.upper():
+        raise NmapParseError("Nmap XML entity declarations are not allowed")
 
 
 def parse_nmap_xml(input_path: str | Path) -> ScanResult:
@@ -47,11 +54,15 @@ def parse_nmap_xml(input_path: str | Path) -> ScanResult:
             f"Nmap XML input exceeds the {MAX_NMAP_XML_BYTES}-byte limit: {path}"
         )
     try:
-        tree = ET.parse(path)
-    except (OSError, ET.ParseError) as exc:
+        content = path.read_bytes()
+        _reject_entity_declarations(content)
+        root = ET.fromstring(
+            content,
+            forbid_dtd=False,
+            forbid_entities=True,
+        )
+    except (OSError, DefusedXmlException, ET.ParseError) as exc:
         raise NmapParseError(f"Unable to parse Nmap XML file '{path}': {exc}") from exc
-
-    root = tree.getroot()
     if root.tag != "nmaprun":
         raise NmapParseError(f"Unexpected XML root element in '{path}': {root.tag}")
     return parse_nmap_element(root, str(path))
@@ -63,16 +74,22 @@ def parse_nmap_xml_content(content: str, source: str = "<nmap output>") -> ScanR
         raise NmapParseError(
             f"Nmap XML content exceeds the {MAX_NMAP_XML_BYTES}-byte limit"
         )
+    encoded = content.encode("utf-8", errors="replace")
     try:
-        root = ET.fromstring(content)
-    except ET.ParseError as exc:
+        _reject_entity_declarations(encoded)
+        root = ET.fromstring(
+            encoded,
+            forbid_dtd=False,
+            forbid_entities=True,
+        )
+    except (DefusedXmlException, ET.ParseError) as exc:
         raise NmapParseError(f"Unable to parse Nmap XML from {source}: {exc}") from exc
     if root.tag != "nmaprun":
         raise NmapParseError(f"Unexpected XML root element in {source}: {root.tag}")
     return parse_nmap_element(root, source)
 
 
-def parse_nmap_element(root: ET.Element, source: str) -> ScanResult:
+def parse_nmap_element(root: Element, source: str) -> ScanResult:
     """Convert a validated Nmap XML element into shared result models."""
     started = _attribute(root, "start")
     if started.isdigit():

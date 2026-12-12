@@ -4,36 +4,37 @@ from __future__ import annotations
 
 import argparse
 import configparser
-from dataclasses import asdict
 import hashlib
 import json
 import logging
 import math
-from pathlib import Path
 import sqlite3
 import sys
+from dataclasses import asdict
+from pathlib import Path
+from typing import ClassVar
 from urllib.parse import urlsplit, urlunsplit
 
-from . import __version__
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from . import __version__
 from .config import Config
-from .core.engine import CoreEngine
 from .core.dependencies import ApprovalResponse
+from .core.engine import CoreEngine
 from .core.exceptions import ConfigurationError, ScopeError
+from .core.models import Asset, Evidence, Finding, Host, Port, ScanResult, Severity
+from .core.observation_details import format_observation_details
+from .core.orchestrator import AssessmentOrchestrator
 from .core.outcomes import (
     format_duration_ms,
     module_error_text,
     module_status_description,
     operational_errors,
 )
-from .core.observation_details import format_observation_details
-from .core.models import Asset, Evidence, Finding, ScanResult, Severity
 from .core.registry import built_in_registry
-from .core.orchestrator import AssessmentOrchestrator
 from .core.scope import ScopeManager, normalize_target
 from .http_inspector import HttpInspectionError, HttpInspectionResult, inspect_http_url
 from .integrations.nmap import NmapError, NmapIntegration
@@ -42,22 +43,20 @@ from .modules.security.checks import attach_http_evidence
 from .modules.web.dns import resolve_authorized_target
 from .modules.web.tls import inspect_tls
 from .reporter import generate_report, write_report
+from .reporting.exports import generate_csv, generate_sarif
 from .reporting.html import generate_html_report
 from .reporting.json_report import generate_json_report
 from .storage.database import Database
 
 
-def build_maintenance_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="reconforge",
-        description="ReconForge 3.1.0 — authorized reconnaissance and assessment",
+def _add_maintenance_commands(
+    parser: argparse.ArgumentParser,
+) -> argparse._SubParsersAction:
+    commands = parser.add_subparsers(
+        dest="command",
+        metavar="{doctor,modules,scan,analyze,web,inspect-http,assets,report,compare,"
+        "history,config}",
     )
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("--config", help="Configuration file (default: ~/.config/reconforge/config.ini).")
-    parser.add_argument("-v", "--verbose", action="store_true", help="Enable diagnostic logging.")
-    parser.add_argument("-q", "--quiet", action="store_true", help="Suppress non-error output.")
-    parser.add_argument("--no-color", action="store_true", help="Disable terminal colors.")
-    commands = parser.add_subparsers(dest="command")
 
     commands.add_parser("doctor", help="Check configuration and optional tool availability.")
     modules = commands.add_parser("modules", help="List trusted built-in modules and their status.")
@@ -70,7 +69,11 @@ def build_maintenance_parser() -> argparse.ArgumentParser:
     analyze = commands.add_parser("analyze", help="Import Nmap XML and generate a report.")
     analyze.add_argument("-i", "--input", required=True, help="Path to Nmap XML input.")
     analyze.add_argument("-o", "--output", help="Report directory (defaults to configured output directory).")
-    analyze.add_argument("--format", choices=("markdown", "html", "json"), default="markdown")
+    analyze.add_argument(
+        "--format",
+        choices=("markdown", "html", "json", "sarif", "csv"),
+        default="markdown",
+    )
     analyze.add_argument("--url", action="append", default=[], help="Explicit in-scope URL for optional HTTP inspection.")
     analyze.add_argument("--http", action="store_true", help="Opt in to inspection of supplied --url values.")
     analyze.add_argument("--timeout", type=float, default=10.0, help="HTTP timeout in seconds.")
@@ -93,7 +96,11 @@ def build_maintenance_parser() -> argparse.ArgumentParser:
 
     report = commands.add_parser("report", help="Render a saved assessment in Markdown, HTML, or JSON.")
     report.add_argument("scan_id", help="Assessment identifier from `reconforge history`.")
-    report.add_argument("--format", choices=("markdown", "html", "json"), default="markdown")
+    report.add_argument(
+        "--format",
+        choices=("markdown", "html", "json", "sarif", "csv"),
+        default="markdown",
+    )
     report.add_argument("-o", "--output", help="Report directory (defaults to configured output directory).")
     report.add_argument("--force", action="store_true", help="Overwrite an existing report.")
 
@@ -108,24 +115,63 @@ def build_maintenance_parser() -> argparse.ArgumentParser:
     config_commands.add_parser("show", help="Display effective configuration.")
     config_commands.add_parser("init", help="Create a private default config without overwriting.")
     config_commands.add_parser("validate", help="Validate the selected configuration file.")
-    return parser
+    return commands
 
 
-def build_parser() -> argparse.ArgumentParser:
-    """Build the positional-target module selection CLI."""
-    parser = argparse.ArgumentParser(
-        prog="reconforge",
-        description="ReconForge 3.1.0 — One command. Multiple intelligence engines.",
-        epilog=(
-            "Examples: reconforge -A lab.example.test; "
-            "reconforge -scan -web 192.0.2.10"
-        ),
+class _UnifiedArgumentParser(argparse.ArgumentParser):
+    """Route positional assessments through the same parser as maintenance commands."""
+
+    _MAINTENANCE_COMMANDS: ClassVar[frozenset[str]] = frozenset({
+        "doctor",
+        "modules",
+        "scan",
+        "analyze",
+        "web",
+        "inspect-http",
+        "assets",
+        "report",
+        "compare",
+        "history",
+        "config",
+    })
+    _GLOBAL_FLAGS: ClassVar[frozenset[str]] = frozenset(
+        {"-v", "--verbose", "-q", "--quiet", "--no-color"}
     )
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument(
-        "--config",
-        help="Optional general-preferences INI file; target entries are ignored.",
-    )
+    def parse_args(self, args=None, namespace=None):
+        argv = list(sys.argv[1:] if args is None else args)
+        if not argv:
+            return super().parse_args(argv, namespace)
+
+        global_argv = []
+        assessment_argv = []
+        index = 0
+        while index < len(argv):
+            item = argv[index]
+            if item == "--config":
+                global_argv.extend(argv[index:index + 2])
+                index += 2
+                continue
+            if item.startswith("--config=") or item in self._GLOBAL_FLAGS:
+                global_argv.append(item)
+                index += 1
+                continue
+            assessment_argv.append(item)
+            index += 1
+
+        if assessment_argv and assessment_argv[0] in {
+            "-h",
+            "--help",
+            "--version",
+        }:
+            return super().parse_args(global_argv + assessment_argv, namespace)
+        if assessment_argv and assessment_argv[0] in self._MAINTENANCE_COMMANDS:
+            routed = global_argv + assessment_argv
+        else:
+            routed = global_argv + ["assessment"] + assessment_argv
+        return super().parse_args(routed, namespace)
+
+
+def _add_assessment_arguments(parser: argparse.ArgumentParser) -> None:
     registry = built_in_registry()
     parser.add_argument("-A", action="store_true", help="Run all registered and applicable modules.")
     for alias in registry.aliases():
@@ -142,12 +188,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--timeout", type=float, default=30.0, help="Per-module timeout in seconds.")
     parser.add_argument("--output-dir", help="Assessment report directory.")
-    parser.add_argument(
-        "--database",
-        help="SQLite assessment history path.",
-    )
-    parser.add_argument("-v", "--verbose", action="store_true", help="Enable diagnostic logging.")
-    parser.add_argument("--no-color", action="store_true", help="Disable terminal colors.")
+    parser.add_argument("--database", help="SQLite assessment history path.")
     parser.add_argument(
         "--non-interactive",
         action="store_true",
@@ -158,7 +199,111 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Explicitly approve suggested additional modules for this assessment.",
     )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the positional-target module selection CLI."""
+    parser = _UnifiedArgumentParser(
+        prog="reconforge-scope",
+        description="ReconForge Scope 3.1.0 — scoped reconnaissance and assessment.",
+        epilog=(
+            "Examples: reconforge-scope -A lab.example.test; "
+            "reconforge-scope -scan -web 192.0.2.10"
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "--config",
+        help="Optional general-preferences INI file; target entries are ignored.",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true", help="Enable diagnostic logging.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="Suppress non-error output.")
+    parser.add_argument("--no-color", action="store_true", help="Disable terminal colors.")
+    commands = _add_maintenance_commands(parser)
+    assessment = commands.add_parser(
+        "assessment",
+        help=argparse.SUPPRESS,
+    )
+    commands._choices_actions = [
+        action
+        for action in commands._choices_actions
+        if action.dest != "assessment"
+    ]
+    _add_assessment_arguments(assessment)
     return parser
+
+
+def build_maintenance_parser() -> argparse.ArgumentParser:
+    """Compatibility alias for callers that previously built the maintenance parser."""
+    return build_parser()
+
+
+def _run_maintenance_info(args, config, emit) -> int:
+    if args.command == "config":
+        if args.config_action == "init":
+            destination = config.initialize_file()
+            emit(f"Configuration created: {destination}")
+        elif args.config_action == "validate":
+            emit(f"Configuration is valid: {config.path}")
+        else:
+            emit(f"Path: {config.path}")
+            emit(f"Authorized targets: {', '.join(config.targets)}")
+            emit(f"Output directory: {config.output_directory}")
+            emit(f"Database: {config.database_path}")
+            emit(f"Network enabled: {str(config.network_enabled).lower()}")
+            emit(f"Web enabled: {str(config.web_enabled).lower()}")
+        return 0
+
+    if args.command == "doctor":
+        emit("RECONFORGE")
+        emit(f"SCOPED RECONNAISSANCE AND ASSESSMENT · v{__version__}")
+        emit(f"Python: {sys.version.split()[0]}")
+        emit(
+            f"Configuration: {config.path} "
+            f"({'present' if config.path.exists() else 'defaults in use'})"
+        )
+        try:
+            version = NmapIntegration().detect()
+            emit(f"Nmap: {version.version}")
+        except NmapError as exc:
+            emit(f"Nmap: unavailable ({exc})")
+            emit("XML import, web inspection, and report features remain available.")
+        return 0
+
+    registry = built_in_registry(config)
+    if getattr(args, "info", None):
+        short = args.info.lower()
+        aliases = {
+            "scan": "network.scan",
+            "web": "web.inspect",
+            "dns": "web.dns",
+            "tls": "web.tls",
+            "osint": "osint.public",
+            "vuln": "vuln.intelligence",
+            "map": "map.graph",
+        }
+        entry = registry.get(aliases.get(short, short))
+        metadata = entry.metadata
+        emit(f"Name: {short}")
+        emit(f"Implementation: {metadata.name}")
+        emit(f"Version: {metadata.version}")
+        emit(f"Description: {metadata.description}")
+        emit(f"Dependencies: {', '.join(metadata.dependencies) or 'none'}")
+        emit(f"Supported targets: {', '.join(metadata.supported_targets)}")
+        emit(f"Required inputs: {', '.join(metadata.required_inputs) or 'none'}")
+        emit(f"Provided outputs: {', '.join(metadata.provided_outputs) or 'none'}")
+        emit(f"Execution mode: {metadata.execution_mode}")
+        emit(f"Default timeout: {metadata.default_timeout}s")
+        emit(f"Enabled: {str(entry.enabled).lower()}")
+        return 0
+    for entry in registry.entries():
+        module = entry.module
+        emit(
+            f"{module.name:<18} {module.category:<10} "
+            f"{'enabled' if entry.enabled else 'disabled':<8} "
+            f"v{module.version} — {module.description}"
+        )
+    return 0
 
 
 def _render(scan: ScanResult, fmt: str, http_results=()) -> str:
@@ -166,6 +311,10 @@ def _render(scan: ScanResult, fmt: str, http_results=()) -> str:
         return generate_html_report(scan)
     if fmt == "json":
         return generate_json_report(scan)
+    if fmt == "sarif":
+        return generate_sarif(scan)
+    if fmt == "csv":
+        return generate_csv(scan)
     return generate_report(scan, http_results)
 
 
@@ -176,7 +325,13 @@ def _write_assessment_report(
     force: bool,
     http_results=(),
 ) -> Path:
-    extension = {"markdown": "md", "html": "html", "json": "json"}[fmt]
+    extension = {
+        "markdown": "md",
+        "html": "html",
+        "json": "json",
+        "sarif": "sarif",
+        "csv": "csv",
+    }[fmt]
     directory = output or "reports"
     return write_report(
         _render(scan, fmt, http_results),
@@ -198,69 +353,8 @@ def _run_maintenance(args: argparse.Namespace) -> int:
     config = Config.load(args.config)
     database = Database(config.database_path)
 
-    if args.command == "config":
-        if args.config_action == "init":
-            destination = config.initialize_file()
-            emit(f"Configuration created: {destination}")
-        elif args.config_action == "validate":
-            emit(f"Configuration is valid: {config.path}")
-        else:
-            emit(f"Path: {config.path}")
-            emit(f"Authorized targets: {', '.join(config.targets)}")
-            emit(f"Output directory: {config.output_directory}")
-            emit(f"Database: {config.database_path}")
-            emit(f"Network enabled: {str(config.network_enabled).lower()}")
-            emit(f"Web enabled: {str(config.web_enabled).lower()}")
-        return 0
-
-    if args.command == "doctor":
-        emit("RECONFORGE")
-        emit(f"THE PENTESTER'S SWISS ARMY KNIFE · v{__version__}")
-        emit(f"Python: {sys.version.split()[0]}")
-        emit(f"Configuration: {config.path} ({'present' if config.path.exists() else 'defaults in use'})")
-        try:
-            version = NmapIntegration().detect()
-            emit(f"Nmap: {version.version}")
-        except NmapError as exc:
-            emit(f"Nmap: unavailable ({exc})")
-            emit("XML import, web inspection, and report features remain available.")
-        return 0
-
-    if args.command == "modules":
-        registry = built_in_registry(config)
-        if getattr(args, "info", None):
-            short = args.info.lower()
-            aliases = {
-                "scan": "network.scan",
-                "web": "web.inspect",
-                "dns": "web.dns",
-                "tls": "web.tls",
-                "osint": "osint.public",
-                "vuln": "vuln.intelligence",
-                "map": "map.graph",
-            }
-            entry = registry.get(aliases.get(short, short))
-            metadata = entry.metadata
-            emit(f"Name: {short}")
-            emit(f"Implementation: {metadata.name}")
-            emit(f"Version: {metadata.version}")
-            emit(f"Description: {metadata.description}")
-            emit(f"Dependencies: {', '.join(metadata.dependencies) or 'none'}")
-            emit(f"Supported targets: {', '.join(metadata.supported_targets)}")
-            emit(f"Required inputs: {', '.join(metadata.required_inputs) or 'none'}")
-            emit(f"Provided outputs: {', '.join(metadata.provided_outputs) or 'none'}")
-            emit(f"Execution mode: {metadata.execution_mode}")
-            emit(f"Default timeout: {metadata.default_timeout}s")
-            emit(f"Enabled: {str(entry.enabled).lower()}")
-            return 0
-        for entry in registry.entries():
-            module = entry.module
-            emit(
-                f"{module.name:<18} {module.category:<10} "
-                f"{'enabled' if entry.enabled else 'disabled':<8} "
-                f"v{module.version} — {module.description}"
-            )
-        return 0
+    if args.command in {"config", "doctor", "modules"}:
+        return _run_maintenance_info(args, config, emit)
 
     if args.command == "inspect-http":
         if not config.web_enabled:
@@ -517,40 +611,14 @@ def _tls_id(host: str, check: str) -> str:
     return "tls-" + hashlib.sha256(f"{host}|{check}".encode()).hexdigest()[:16]
 
 
-def _is_maintenance_invocation(argv: list[str]) -> bool:
-    commands = {
-        "doctor",
-        "modules",
-        "scan",
-        "analyze",
-        "web",
-        "inspect-http",
-        "assets",
-        "report",
-        "compare",
-        "history",
-        "config",
-    }
-    index = 0
-    while index < len(argv):
-        item = argv[index]
-        if item == "--config":
-            index += 2
-            continue
-        if item in {"-v", "--verbose", "-q", "--quiet", "--no-color"}:
-            index += 1
-            continue
-        return item in commands
-    return False
-
-
 def _is_ip_target(value: str) -> bool:
     return normalize_target(value).is_ip
 
 
 def _handle_exception(exc: Exception, verbose: bool) -> int:
+    logger = logging.getLogger(__name__)
     if verbose:
-        logging.exception("Command failed")
+        logger.exception("Command failed")
     print(f"Error: {exc}", file=sys.stderr)
     return 2
 
@@ -562,13 +630,13 @@ def _run_assessment(args: argparse.Namespace) -> int:
             args.verbose,
         )
     selected = _select_modules(args)
-    if not selected:
-        print(
-            "Choose one or more module flags and a single positional target; use "
-            "`reconforge -h` for examples."
-        )
-        return 0
     if not args.target:
+        if not selected:
+            print(
+                "Choose one or more module flags and a single positional target; use "
+                "`reconforge -h` for examples."
+            )
+            return 0
         print("Error: a positional target is required for the selected module(s).", file=sys.stderr)
         return 2
     try:
@@ -590,6 +658,12 @@ def _run_assessment(args: argparse.Namespace) -> int:
             target = scope.validate_target(identity.canonical, resolve=False)
     except ScopeError as exc:
         return _handle_exception(exc, args.verbose)
+    if not selected:
+        print(
+            "Choose one or more module flags and a single positional target; use "
+            "`reconforge -h` for examples."
+        )
+        return 0
     try:
         output_directory, database_path = _assessment_paths(args)
         dependency_approver = None
@@ -712,7 +786,10 @@ def _display_assessment(scan: ScanResult, target: str, *, no_color: bool) -> Non
     ports.add_column("Protocol")
     ports.add_column("Service")
     ports.add_column("Product / version")
-    unique_services = {}
+    unique_services: dict[
+        tuple[str, str, int | None],
+        tuple[Host, Port],
+    ] = {}
     for host in scan.hosts:
         for port in host.ports:
             if port.state.lower() == "open":
@@ -733,16 +810,17 @@ def _display_assessment(scan: ScanResult, target: str, *, no_color: bool) -> Non
     if scan.observations:
         evidence_ids = {item.id for item in scan.evidence}
         console.print(Text("Evidence and provenance", style="bold cyan"))
-        for item in scan.observations[:500]:
+        for observation in scan.observations[:500]:
             references = ", ".join(
                 identifier
-                for identifier in item.evidence_ids
+                for identifier in observation.evidence_ids
                 if identifier in evidence_ids
             ) or "none recorded"
             console.print(
                 Text(
-                    f"{item.kind} · asset: {item.asset_id} · "
-                    f"{format_observation_details(item)} · source: {item.source} · "
+                    f"{observation.kind} · asset: {observation.asset_id} · "
+                    f"{format_observation_details(observation)} · source: "
+                    f"{observation.source} · "
                     f"evidence: {references}"
                 ),
                 soft_wrap=True,
@@ -772,10 +850,10 @@ def _display_assessment(scan: ScanResult, target: str, *, no_color: bool) -> Non
                 ("New services", "new_open_services", []),
                 ("Services no longer observed", "no_longer_observed_open_services", []),
             ):
-                history.add_row(label, str(len(comparison.get(key, fallback))))
+                history.add_row(label, str(_collection_length(comparison.get(key, fallback))))
             console.print(history)
 
-    web_items = scan.metadata.get("http_inspections", [])
+    web_items = scan.metadata.get("http_inspections") or []
     if not web_items and isinstance(scan.metadata.get("http"), dict):
         web_items = [scan.metadata["http"]]
     if web_items:
@@ -860,17 +938,22 @@ def _assessment_paths(args: argparse.Namespace) -> tuple[str, str]:
     return output_directory, database_path
 
 
+def _collection_length(value: object) -> int:
+    return len(value) if isinstance(value, (list, tuple, set, dict)) else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     actual_argv = list(sys.argv[1:] if argv is None else argv)
-    maintenance = _is_maintenance_invocation(actual_argv)
-    parser = build_maintenance_parser() if maintenance else build_parser()
+    parser = build_parser()
     args = parser.parse_args(actual_argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.WARNING,
         format="%(levelname)s: %(message)s",
     )
     try:
-        if maintenance:
+        if args.command is None:
+            return _run_maintenance(args)
+        if args.command != "assessment":
             return _run_maintenance(args)
         return _run_assessment(args)
     except KeyboardInterrupt:

@@ -6,7 +6,6 @@ from collections.abc import Mapping
 
 from .models import Observation
 
-
 _SENSITIVE_KEYS = (
     "password",
     "secret",
@@ -161,7 +160,7 @@ def _generic_fields(
             ]
             _add(fields, str(key).replace("_", " "), ", ".join(safe_items))
         elif isinstance(item, Mapping):
-            nested = []
+            nested: list[tuple[str, object]] = []
             _generic_fields(nested, item, observation_kind)
             if nested:
                 _add(

@@ -5,13 +5,12 @@ import pytest
 from reconforge.core.scope import ScopeManager
 from reconforge.http_inspector import (
     HttpInspectionError,
+    _cookie_metadata,
+    _request_once,
     _SameHostRedirectHandler,
     _ScopedRedirectHandler,
-    _cookie_metadata,
     inspect_http_url,
-    _request_once,
 )
-
 
 SCOPE = ScopeManager(["example.test"])
 
@@ -158,6 +157,28 @@ def test_html_metadata_robots_and_sitemap_are_bounded_and_passive():
     assert result.public_metadata["sitemap.xml"]["location_count"] == 1
     assert request.call_count == 3
     assert "do-not-store" not in repr(result)
+
+
+def test_sitemap_rejects_internal_xml_entities():
+    sitemap = (
+        b'<!DOCTYPE urlset [<!ENTITY x "expanded">]>'
+        b"<urlset><url><loc>&x;</loc></url></urlset>"
+    )
+    responses = [
+        (200, "OK", {"Content-Type": "text/html"}, b"<html></html>"),
+        (200, "OK", {"Content-Type": "text/plain"}, b"User-agent: *\n"),
+        (200, "OK", {"Content-Type": "application/xml"}, sitemap),
+    ]
+    with (
+        patch.object(ScopeManager, "resolve", return_value={"192.0.2.10"}),
+        patch("reconforge.http_inspector._request_once", side_effect=responses),
+    ):
+        result = inspect_http_url(
+            "https://example.test/", scope=SCOPE, confirmed=True
+        )
+
+    assert result.public_metadata["sitemap.xml"]["parse_status"] == "invalid_xml"
+
 
 def test_non_2xx_status_is_a_response_not_an_operational_error():
     result, _ = _inspect_with_response(
@@ -315,12 +336,11 @@ def test_redirect_to_out_of_scope_target_is_blocked():
         patch(
             "reconforge.http_inspector._request_once",
             return_value=(302, "Found", {"Location": "https://other.example/"}, b""),
-        ),
+        ),pytest.raises(HttpInspectionError, match="Redirect blocked")
     ):
-        with pytest.raises(HttpInspectionError, match="Redirect blocked"):
-            inspect_http_url(
-                "https://example.test/", scope=SCOPE, confirmed=True
-            )
+        inspect_http_url(
+            "https://example.test/", scope=SCOPE, confirmed=True
+        )
 
 
 def test_http_request_preserves_host_header_and_url_path():

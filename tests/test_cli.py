@@ -1,6 +1,6 @@
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -24,7 +24,7 @@ def test_version_and_python_module_help(capsys):
 
 def test_configuration_cli_workflow(tmp_path, capsys):
     path = tmp_path / "config.ini"
-    assert main(["--config", str(path), "config", "init"]) == 0
+    assert main([f"--config={path}", "config", "init"]) == 0
     assert path.exists()
     assert main(["--config", str(path), "config", "validate"]) == 0
     assert "valid" in capsys.readouterr().out
@@ -124,6 +124,20 @@ def test_keyboard_interrupt_has_consistent_exit_code(monkeypatch, capsys):
     )
     assert main(["-dns", "example.test"]) == 130
     assert "interrupted" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "0x7f.1",
+        "2130706433",
+        "::ffff:127.0.0.1",
+        "http://good.com@evil.com/",
+    ],
+)
+def test_invalid_scope_target_is_rejected_without_module_flag(target, capsys):
+    assert main([target]) == 2
+    assert "Error:" in capsys.readouterr().err
 
 
 def test_cli_orchestrator_nmap_flow_needs_no_target_config(tmp_path, capsys):
@@ -299,9 +313,9 @@ def test_confirmation_option_is_removed_and_assessment_does_not_prompt(
             "--output-dir",
             str(tmp_path / "reports"),
         ]
-    ) == 0
+    ) == 1
     output = capsys.readouterr().out
-    assert "completed" in output
+    assert "no_data" in output.lower()
     assert "Proceed?" not in output
     assert "\x1b[" not in output
 
@@ -466,9 +480,9 @@ def test_new_cli_uses_only_general_optional_configuration(tmp_path, capsys):
             "--config",
             str(preferences),
         ]
-    ) == 0
+    ) == 1
     output = capsys.readouterr().out
     assert "osint" in output
-    assert "completed" in output.lower()
+    assert "no_data" in output.lower()
     assert (tmp_path / "configured-reports").is_dir()
     assert (tmp_path / "configured-history.sqlite3").is_file()

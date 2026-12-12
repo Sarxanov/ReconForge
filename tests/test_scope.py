@@ -6,6 +6,11 @@ from reconforge.core.exceptions import ScopeError
 from reconforge.core.scope import ResolvedTarget, ScopeManager, normalize_target
 
 
+def test_special_purpose_address_emits_warning():
+    with pytest.warns(RuntimeWarning, match="Special-purpose address"):
+        ScopeManager(["0.0.0.0"]).validate_target("0.0.0.0")
+
+
 def test_ip_cidr_and_ipv6_scope_validation():
     scope = ScopeManager(["192.0.2.0/28", "2001:db8::1"])
     assert scope.validate_target("192.0.2.4") == "192.0.2.4"

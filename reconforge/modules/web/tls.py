@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import math
 import ssl
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 from ...core.exceptions import ScopeError
@@ -22,9 +22,13 @@ class TLSInspectionResult:
     subject_alt_names: list[dict[str, str]] = field(default_factory=list)
     not_before: str = ""
     not_after: str = ""
+    certificate_expiry: str = ""
     expired: bool | None = None
     hostname_matches: bool | None = None
     tls_version: str = ""
+    tls_cipher: str = ""
+    tls_cipher_bits: int | None = None
+    tls_protocol_probe_status: str = "not_probed"
     certificate_verified: bool | None = None
     chain_validated: bool | None = None
     chain_certificate_count: int | None = None
@@ -77,18 +81,30 @@ def inspect_tls(
             try:
                 with context.wrap_socket(raw, server_hostname=hostname) as connection:
                     certificate = connection.getpeercert()
+                    if certificate is None:
+                        raise ssl.SSLError("Peer certificate unavailable")
                     result.certificate_subject = _format_name(
                         certificate.get("subject", ())
                     )
                     result.certificate_issuer = _format_name(
                         certificate.get("issuer", ())
                     )
-                    result.subject_alt_names = [
-                        {"type": str(kind), "value": str(value)}
-                        for kind, value in certificate.get("subjectAltName", ())
-                    ]
-                    result.not_before = certificate.get("notBefore", "")
-                    result.not_after = certificate.get("notAfter", "")
+                    subject_alt_names = certificate.get("subjectAltName", ())
+                    if isinstance(subject_alt_names, tuple):
+                        result.subject_alt_names = [
+                            {"type": str(kind), "value": str(value)}
+                            for kind, value in subject_alt_names
+                            if isinstance(kind, str) and isinstance(value, str)
+                        ]
+                    not_before = certificate.get("notBefore", "")
+                    not_after = certificate.get("notAfter", "")
+                    result.not_before = (
+                        not_before if isinstance(not_before, str) else ""
+                    )
+                    result.not_after = (
+                        not_after if isinstance(not_after, str) else ""
+                    )
+                    result.certificate_expiry = result.not_after
                     if result.not_after:
                         expires = ssl.cert_time_to_seconds(result.not_after)
                         result.expired = (
@@ -96,6 +112,12 @@ def inspect_tls(
                         )
                     result.hostname_matches = True
                     result.tls_version = connection.version() or ""
+                    cipher = connection.cipher()
+                    if isinstance(cipher, tuple) and len(cipher) >= 3:
+                        result.tls_cipher = str(cipher[0] or "")
+                        result.tls_cipher_bits = (
+                            int(cipher[2]) if isinstance(cipher[2], int) else None
+                        )
                     result.certificate_verified = True
                     result.chain_validated = True
                     get_verified_chain = getattr(connection, "get_verified_chain", None)

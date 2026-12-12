@@ -1,21 +1,56 @@
+import json
+from unittest.mock import MagicMock, patch
+
 from reconforge.core.correlation import CorrelationEngine
 from reconforge.core.models import Asset, Observation, Relationship, ScanResult
 from reconforge.core.scope import ScopeManager
 from reconforge.modules.map.module import MAPModule
 from reconforge.modules.osint.module import OSINTModule
-from reconforge.modules.vuln.module import VULNModule
+from reconforge.modules.osint.provider import CrtShProvider
+from reconforge.modules.vuln.module import NVDProvider, VULNModule, cpe_name
 
 
-def test_osint_module_returns_provenance_without_active_expansion():
-    result = OSINTModule().run(
+def test_osint_module_collects_crt_sh_names_without_active_probing():
+    response = MagicMock()
+    response.read.return_value = json.dumps([
+        {"name_value": "api.example.test\n*.example.test", "issuer_name": "Test CA"},
+        {"common_name": "www.example.test", "issuer_name": "Test CA"},
+    ]).encode()
+    response.__enter__.return_value = response
+    with patch("reconforge.modules.osint.provider.urlopen", return_value=response):
+        result = OSINTModule().run(
+            "example.test",
+            ScopeManager(["example.test"]),
+            confirmed=True,
+            timeout=1,
+        )
+    assert result.status == "completed"
+    assert result.providers[0].provider == "crt_sh"
+    assert {
+        item["value"]["name"]
+        for item in result.providers[0].observations
+        if item["kind"] == "osint.certificate_name"
+    } == {"api.example.test", "example.test", "www.example.test"}
+
+
+def test_crt_sh_provider_reports_failed_response():
+    with patch(
+        "reconforge.modules.osint.provider.urlopen",
+        side_effect=OSError("offline"),
+    ):
+        result = CrtShProvider().run("example.test")
+    assert result.status == "failed"
+    assert result.errors == ["offline"]
+
+
+def test_osint_module_reports_provider_failure_as_no_data():
+    result = OSINTModule(providers=[object()]).run(
         "example.test",
         ScopeManager(["example.test"]),
         confirmed=True,
         timeout=1,
     )
-    assert result.status == "completed"
-    assert result.providers
-    assert result.providers[0].observations[0]["value"]["scope_classification"] == "in_scope"
+    assert result.status == "no_data"
 
 
 def test_vuln_module_requires_version_and_reports_provider_state():
@@ -26,6 +61,55 @@ def test_vuln_module_requires_version_and_reports_provider_state():
     )
     assert result.status == "not_applicable"
     assert "version" in result.error.lower()
+
+
+def test_cpe_name_is_exact_and_unknown_technology_is_not_guessed():
+    assert cpe_name("nginx", "1.25.4") == (
+        "cpe:2.3:a:f5:nginx:1.25.4:*:*:*:*:*:*:*"
+    )
+    assert cpe_name("unknown", "1.0") == ""
+
+
+def test_nvd_provider_caches_cpe_results_and_enriches_kev_epss(tmp_path):
+    payload = {
+        "vulnerabilities": [
+            {
+                "cve": {
+                    "id": "CVE-2025-0001",
+                    "metrics": {
+                        "cvssMetricV31": [
+                            {"cvssData": {"baseSeverity": "HIGH", "baseScore": 8.1}}
+                        ]
+                    },
+                }
+            }
+        ]
+    }
+    kev = MagicMock()
+    kev.lookup.return_value = {
+        "CVE-2025-0001": {"dateAdded": "2025-01-01"}
+    }
+    epss = MagicMock()
+    epss.lookup.return_value = {
+        "CVE-2025-0001": {"epss": "0.42", "percentile": "0.97"}
+    }
+    provider = NVDProvider(
+        cache_path=tmp_path / "nvd.sqlite3",
+        kev_provider=kev,
+        epss_provider=epss,
+    )
+    with patch(
+        "reconforge.modules.vuln.module._read_json",
+        return_value=payload,
+    ) as read_json:
+        first = provider.lookup("nginx", "1.25.4", 1)
+        second = provider.lookup("nginx", "1.25.4", 1)
+    assert read_json.call_count == 1
+    assert first == second
+    assert first[0].known_exploited is True
+    assert first[0].kev_date == "2025-01-01"
+    assert first[0].epss_score == 0.42
+    assert first[0].epss_percentile == 0.97
 
 
 def test_map_module_serializes_only_existing_assets_and_relationships():

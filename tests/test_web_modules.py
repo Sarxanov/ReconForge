@@ -1,6 +1,5 @@
-from unittest.mock import MagicMock, patch
-
 import ssl
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -62,6 +61,7 @@ def test_tls_inspection_keeps_certificate_verification_enabled():
         "notAfter": "Jan  1 00:00:00 2035 GMT",
     }
     connection.version.return_value = "TLSv1.3"
+    connection.cipher.return_value = ("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256)
     connection.__enter__.return_value = connection
     raw_socket = MagicMock()
     context.wrap_socket.return_value = connection
@@ -74,6 +74,10 @@ def test_tls_inspection_keeps_certificate_verification_enabled():
     assert result.certificate_verified is True
     assert result.hostname_matches is True
     assert result.tls_version == "TLSv1.3"
+    assert result.tls_cipher == "TLS_AES_256_GCM_SHA384"
+    assert result.tls_cipher_bits == 256
+    assert result.certificate_expiry == "Jan  1 00:00:00 2035 GMT"
+    assert result.tls_protocol_probe_status == "not_probed"
     assert result.subject_alt_names == [
         {"type": "DNS", "value": "example.test"},
         {"type": "DNS", "value": "www.example.test"},
