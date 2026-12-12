@@ -68,6 +68,11 @@ reconforge-scope modules
 reconforge-scope modules --info vuln
 ```
 
+The positional assessment `--timeout` option caps each selected module's
+timeout. By default, the Nmap module uses the `[network.scan]` `timeout` value
+from the INI config (600 seconds unless configured otherwise); other modules
+retain their own registry defaults.
+
 Reports are automatically generated in Markdown and JSON under `reports/`.
 HTML is available only through explicit `report --format html` or
 `analyze --format html` export. History defaults to

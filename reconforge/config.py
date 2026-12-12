@@ -26,6 +26,7 @@ class Config:
         database_path: Path | None = None,
         network_enabled: bool = True,
         web_enabled: bool = True,
+        network_scan_timeout: int = 600,
     ) -> None:
         self.path = path
         self.targets = targets
@@ -36,6 +37,7 @@ class Config:
         )
         self.network_enabled = network_enabled
         self.web_enabled = web_enabled
+        self.network_scan_timeout = network_scan_timeout
         self._scope = ScopeManager(
             list(targets), require_confirmation=require_confirmation
         )
@@ -43,6 +45,10 @@ class Config:
             raise ConfigurationError("require_confirmation must remain enabled for active operations")
         if not output_directory.strip():
             raise ConfigurationError("output_directory must not be empty")
+        if not 0 < network_scan_timeout <= 3600:
+            raise ConfigurationError(
+                "network.scan timeout must be greater than zero and at most 3600 seconds"
+            )
 
     @property
     def scope(self) -> ScopeManager:
@@ -54,31 +60,56 @@ class Config:
         parser = configparser.ConfigParser()
         if not config_path.exists():
             return cls(path=config_path)
-        for section in ("general", "scope", "network", "web"):
-            parser.add_section(section)
         try:
             with config_path.open(encoding="utf-8") as file:
                 parser.read_file(file)
-            general = parser["general"]
-            scope = parser["scope"]
-            network = parser["network"]
-            web = parser["web"]
             targets = tuple(
-                item.strip() for item in scope.get("targets", "127.0.0.1").split(",")
+                item.strip()
+                for item in parser.get("scope", "targets", fallback="127.0.0.1").split(",")
                 if item.strip()
             )
-            db_value = general.get("database_path", "").strip()
+            db_value = parser.get("general", "database_path", fallback="").strip()
             return cls(
                 path=config_path,
                 targets=targets,
-                require_confirmation=scope.getboolean("require_confirmation", True),
-                output_directory=general.get("output_directory", "reports").strip(),
+                require_confirmation=parser.getboolean(
+                    "scope", "require_confirmation", fallback=True
+                ),
+                output_directory=parser.get(
+                    "general", "output_directory", fallback="reports"
+                ).strip(),
                 database_path=Path(db_value).expanduser() if db_value else None,
-                network_enabled=network.getboolean("enabled", True),
-                web_enabled=web.getboolean("enabled", True),
+                network_enabled=parser.getboolean(
+                    "network", "enabled", fallback=True
+                ),
+                web_enabled=parser.getboolean("web", "enabled", fallback=True),
+                network_scan_timeout=parser.getint(
+                    "network.scan", "timeout", fallback=600
+                ),
             )
         except (OSError, configparser.Error, ValueError, KeyError) as exc:
             raise ConfigurationError(f"Unable to load configuration {config_path}: {exc}") from exc
+
+    @classmethod
+    def load_network_scan_timeout(cls, path: str | Path | None = None) -> int:
+        """Read only the Nmap module timeout, ignoring legacy scope settings."""
+        config_path = Path(path).expanduser() if path else DEFAULT_CONFIG_PATH
+        if not config_path.exists():
+            return 600
+        parser = configparser.ConfigParser()
+        try:
+            with config_path.open(encoding="utf-8") as file:
+                parser.read_file(file)
+            timeout = parser.getint("network.scan", "timeout", fallback=600)
+        except (OSError, configparser.Error, ValueError) as exc:
+            raise ConfigurationError(
+                f"Unable to load Nmap timeout from {config_path}: {exc}"
+            ) from exc
+        if not 0 < timeout <= 3600:
+            raise ConfigurationError(
+                "network.scan timeout must be greater than zero and at most 3600 seconds"
+            )
+        return timeout
 
     @staticmethod
     def template() -> str:
@@ -93,7 +124,9 @@ class Config:
             "[network]\n"
             "enabled = true\n\n"
             "[web]\n"
-            "enabled = true\n"
+            "enabled = true\n\n"
+            "[network.scan]\n"
+            "timeout = 600\n"
         )
 
     def initialize_file(self) -> Path:

@@ -224,7 +224,9 @@ class ModuleRegistry:
         return entry.module.run(*args, **kwargs)
 
 
-def built_in_registry(config=None) -> ModuleRegistry:
+def built_in_registry(
+    config=None, *, network_scan_timeout: int | None = None
+) -> ModuleRegistry:
     """Build the trusted module registry without scanning plugin directories."""
     from ..http_inspector import WebInspector
     from ..modules.map.module import MAPModule
@@ -246,7 +248,11 @@ def built_in_registry(config=None) -> ModuleRegistry:
             supported_targets=("hostname", "ipv4", "ipv6", "cidr"),
             provided_outputs=("hosts", "ports", "services"),
             execution_mode="active",
-            default_timeout=600,
+            default_timeout=(
+                network_scan_timeout
+                if network_scan_timeout is not None
+                else getattr(config, "network_scan_timeout", 600)
+            ),
         ),
         aliases=("scan",),
     )

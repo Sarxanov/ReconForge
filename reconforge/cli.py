@@ -186,7 +186,11 @@ def _add_assessment_arguments(parser: argparse.ArgumentParser) -> None:
         nargs="?",
         help="One IPv4/IPv6 address or hostname, or an HTTP(S) URL for web/TLS.",
     )
-    parser.add_argument("--timeout", type=float, default=30.0, help="Per-module timeout in seconds.")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        help="Cap module timeouts in seconds (maximum 3600).",
+    )
     parser.add_argument("--output-dir", help="Assessment report directory.")
     parser.add_argument("--database", help="SQLite assessment history path.")
     parser.add_argument(
@@ -624,7 +628,9 @@ def _handle_exception(exc: Exception, verbose: bool) -> int:
 
 
 def _run_assessment(args: argparse.Namespace) -> int:
-    if not math.isfinite(args.timeout) or args.timeout <= 0 or args.timeout > 3600:
+    if args.timeout is not None and (
+        not math.isfinite(args.timeout) or args.timeout <= 0 or args.timeout > 3600
+    ):
         return _handle_exception(
             ValueError("Timeout must be finite, greater than zero, and at most 3600 seconds"),
             args.verbose,
@@ -691,7 +697,10 @@ def _run_assessment(args: argparse.Namespace) -> int:
         orchestrator = AssessmentOrchestrator(
             Database(database_path),
             output_directory,
-            timeout=args.timeout,
+            registry=built_in_registry(
+                network_scan_timeout=Config.load_network_scan_timeout(args.config)
+            ),
+            timeout=args.timeout if args.timeout is not None else 3600.0,
             dependency_approver=dependency_approver,
         )
         if not getattr(args, "quiet", False) and sys.stderr.isatty():

@@ -175,6 +175,37 @@ def test_cli_orchestrator_nmap_flow_needs_no_target_config(tmp_path, capsys):
     assert len(list((tmp_path / "reports").glob("reconforge-*.json"))) == 1
 
 
+def test_assessment_uses_configured_nmap_timeout_by_default(tmp_path, capsys):
+    config = tmp_path / "config.ini"
+    config.write_text("[network.scan]\ntimeout = 900\n")
+    nmap_xml = (
+        '<nmaprun scanner="nmap"><host><status state="up"/>'
+        '<address addr="127.0.0.1" addrtype="ipv4"/>'
+        '<ports><port protocol="tcp" portid="80"><state state="open"/>'
+        '<service name="http"/></port></ports></host></nmaprun>'
+    )
+    calls = [
+        SimpleNamespace(stdout="Nmap version 7.95", stderr=""),
+        SimpleNamespace(stdout=nmap_xml, stderr=""),
+    ]
+    with (
+        patch("reconforge.integrations.nmap.shutil.which", return_value="/usr/bin/nmap"),
+        patch("reconforge.integrations.nmap.subprocess.run", side_effect=calls) as run,
+    ):
+        exit_code = main(
+            [
+                "--config", str(config),
+                "-scan", "127.0.0.1",
+                "--database", str(tmp_path / "history.sqlite3"),
+                "--output-dir", str(tmp_path / "reports"),
+            ]
+        )
+
+    assert exit_code == 0
+    assert "completed" in capsys.readouterr().out
+    assert 899.0 < run.call_args.kwargs["timeout"] <= 900.0
+
+
 def test_local_end_to_end_scan_web_persistence_and_reports(tmp_path, monkeypatch):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
