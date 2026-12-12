@@ -12,11 +12,25 @@ def test_defaults_and_private_non_overwriting_init(tmp_path: Path):
     config = Config.load(config_path)
     assert config.targets == ("127.0.0.1",)
     assert config.require_confirmation
+    assert config.network_scan_timeout == 600
     config.initialize_file()
     assert config_path.stat().st_mode & 0o777 == 0o600
     with pytest.raises(FileExistsError):
         config.initialize_file()
-    assert Config.load(config_path).targets == ("127.0.0.1",)
+    loaded = Config.load(config_path)
+    assert loaded.targets == ("127.0.0.1",)
+    assert loaded.network_scan_timeout == 600
+
+
+def test_network_scan_timeout_is_configurable_and_bounded(tmp_path: Path):
+    config_path = tmp_path / "config.ini"
+    config_path.write_text("[network.scan]\ntimeout = 900\n")
+
+    assert Config.load(config_path).network_scan_timeout == 900
+
+    config_path.write_text("[network.scan]\ntimeout = 3601\n")
+    with pytest.raises(ConfigurationError, match="network.scan timeout"):
+        Config.load(config_path)
 
 
 def test_rejects_invalid_scope_and_disabled_confirmation(tmp_path: Path):

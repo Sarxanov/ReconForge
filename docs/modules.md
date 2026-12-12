@@ -49,11 +49,42 @@ With a selected network scan, TLS endpoints are selected only from validated
 open services identified as HTTPS/TLS. For bare targets without network
 discovery, explicitly selecting `-tls` checks the bounded default HTTPS endpoint.
 
-## `osint` (experimental)
+## `osint`
 
-`-osint` runs the experimental built-in provider adapter. The current adapter
-does not perform active public-source collection and reports `no_data` rather
-than claiming completed OSINT work.
+`-osint` combines crt.sh certificate-transparency JSON, ProjectDiscovery
+subfinder JSONL, theHarvester's JSON export (using the passive `crtsh` source),
+and dnsx JSONL DNS records. The external command options are limited to
+documented passive modes and bounded by `[tool.crtsh]`, `[tool.subfinder]`,
+`[tool.theharvester]`, and `[tool.dnsx]` timeout/rate/thread settings. Install
+subfinder and dnsx with `go install`; install theHarvester with `pipx`.
+
+Every discovered name is checked against the assessment's `ScopeManager`.
+Names outside scope remain listed in the OSINT report but are not passed to
+dnsx and do not become assets. DNS-derived addresses and CNAMEs are checked
+again before being added as assets; rejected addresses are retained in the
+report as out of scope. Discovery never expands authorization or triggers
+active probing. Missing optional binaries are reported as skipped, and each
+provider has an independent outcome.
+
+The generated INI template includes conservative defaults. For example:
+
+```ini
+[tool.crtsh]
+timeout = 10
+
+[tool.subfinder]
+timeout = 60
+rate_limit = 10
+
+[tool.theharvester]
+timeout = 120
+threads = 2
+
+[tool.dnsx]
+timeout = 30
+threads = 5
+rate_limit = 10
+```
 
 ## `vuln`
 

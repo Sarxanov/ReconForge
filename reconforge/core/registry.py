@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
 
 
@@ -224,7 +225,12 @@ class ModuleRegistry:
         return entry.module.run(*args, **kwargs)
 
 
-def built_in_registry(config=None) -> ModuleRegistry:
+def built_in_registry(
+    config=None,
+    *,
+    network_scan_timeout: int | None = None,
+    tool_config_path: str | Path | None = None,
+) -> ModuleRegistry:
     """Build the trusted module registry without scanning plugin directories."""
     from ..http_inspector import WebInspector
     from ..modules.map.module import MAPModule
@@ -246,7 +252,11 @@ def built_in_registry(config=None) -> ModuleRegistry:
             supported_targets=("hostname", "ipv4", "ipv6", "cidr"),
             provided_outputs=("hosts", "ports", "services"),
             execution_mode="active",
-            default_timeout=600,
+            default_timeout=(
+                network_scan_timeout
+                if network_scan_timeout is not None
+                else getattr(config, "network_scan_timeout", 600)
+            ),
         ),
         aliases=("scan",),
     )
@@ -292,14 +302,14 @@ def built_in_registry(config=None) -> ModuleRegistry:
         aliases=("tls",),
     )
     registry.register(
-        OSINTModule(),
+        OSINTModule(config_path=tool_config_path or getattr(config, "path", None)),
         metadata=ModuleMetadata(
             "osint.public", "3.1",
             "Passive public-source intelligence with provenance and scope classification.",
-            supported_targets=("hostname", "ipv4", "ipv6"),
+            supported_targets=("hostname",),
             provided_outputs=("osint_observations", "provider_status"),
             execution_mode="passive",
-            default_timeout=30,
+            default_timeout=120,
         ),
         aliases=("osint",),
     )

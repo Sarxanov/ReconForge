@@ -37,8 +37,14 @@ from .core.outcomes import (
 from .core.registry import built_in_registry
 from .core.scope import ScopeManager, normalize_target
 from .http_inspector import HttpInspectionError, HttpInspectionResult, inspect_http_url
-from .integrations.nmap import NmapError, NmapIntegration
+from .integrations.nmap import NmapError
+from .integrations.tool_adapter import (
+    ToolAdapter,
+    ToolAdapterError,
+    format_tool_status_table,
+)
 from .modules.analysis.comparison import compare_scans
+from .modules.osint.module import OSINTModule
 from .modules.security.checks import attach_http_evidence
 from .modules.web.dns import resolve_authorized_target
 from .modules.web.tls import inspect_tls
@@ -186,7 +192,21 @@ def _add_assessment_arguments(parser: argparse.ArgumentParser) -> None:
         nargs="?",
         help="One IPv4/IPv6 address or hostname, or an HTTP(S) URL for web/TLS.",
     )
-    parser.add_argument("--timeout", type=float, default=30.0, help="Per-module timeout in seconds.")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        help="Cap module timeouts in seconds (maximum 3600).",
+    )
+    parser.add_argument(
+        "--authorized",
+        action="store_true",
+        help="Confirm authorization before an active ToolAdapter runs.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print ToolAdapter argument lists without executing tools.",
+    )
     parser.add_argument("--output-dir", help="Assessment report directory.")
     parser.add_argument("--database", help="SQLite assessment history path.")
     parser.add_argument(
@@ -239,6 +259,17 @@ def build_maintenance_parser() -> argparse.ArgumentParser:
 
 
 def _run_maintenance_info(args, config, emit) -> int:
+    tools = (
+        ToolAdapter(
+            "nmap",
+            install_hint="Install Nmap with your operating system package manager.",
+            scope=config.scope,
+            active=True,
+            executable="nmap",
+            version_args=("--version",),
+            config_path=config.path,
+        ),
+    )
     if args.command == "config":
         if args.config_action == "init":
             destination = config.initialize_file()
@@ -262,12 +293,14 @@ def _run_maintenance_info(args, config, emit) -> int:
             f"Configuration: {config.path} "
             f"({'present' if config.path.exists() else 'defaults in use'})"
         )
-        try:
-            version = NmapIntegration().detect()
-            emit(f"Nmap: {version.version}")
-        except NmapError as exc:
-            emit(f"Nmap: unavailable ({exc})")
+        nmap = tools[0].status()
+        if nmap.installed:
+            emit(f"Nmap: {nmap.version}")
+        else:
+            emit("Nmap: unavailable (tool not installed: nmap)")
             emit("XML import, web inspection, and report features remain available.")
+        emit("Tools:")
+        emit(format_tool_status_table(tools))
         return 0
 
     registry = built_in_registry(config)
@@ -295,6 +328,8 @@ def _run_maintenance_info(args, config, emit) -> int:
         emit(f"Execution mode: {metadata.execution_mode}")
         emit(f"Default timeout: {metadata.default_timeout}s")
         emit(f"Enabled: {str(entry.enabled).lower()}")
+        emit("Tools:")
+        emit(format_tool_status_table(tools))
         return 0
     for entry in registry.entries():
         module = entry.module
@@ -303,6 +338,8 @@ def _run_maintenance_info(args, config, emit) -> int:
             f"{'enabled' if entry.enabled else 'disabled':<8} "
             f"v{module.version} — {module.description}"
         )
+    emit("Tools:")
+    emit(format_tool_status_table(tools))
     return 0
 
 
@@ -624,7 +661,9 @@ def _handle_exception(exc: Exception, verbose: bool) -> int:
 
 
 def _run_assessment(args: argparse.Namespace) -> int:
-    if not math.isfinite(args.timeout) or args.timeout <= 0 or args.timeout > 3600:
+    if args.timeout is not None and (
+        not math.isfinite(args.timeout) or args.timeout <= 0 or args.timeout > 3600
+    ):
         return _handle_exception(
             ValueError("Timeout must be finite, greater than zero, and at most 3600 seconds"),
             args.verbose,
@@ -664,6 +703,42 @@ def _run_assessment(args: argparse.Namespace) -> int:
             "`reconforge -h` for examples."
         )
         return 0
+    if args.dry_run:
+        if "scan" in selected and not args.authorized:
+            return _handle_exception(
+                ValueError("Nmap dry-run requires explicit --authorized confirmation"),
+                args.verbose,
+            )
+        print("Dry run: no assessment modules will execute.")
+        if "scan" in selected:
+            options = ["-sV", "--version-light", "-T3", "-oX", "-", "--"]
+            if identity.is_ip and ":" in identity.canonical:
+                options.insert(0, "-6")
+            adapter = ToolAdapter(
+                "nmap",
+                install_hint="Install Nmap with your operating system package manager.",
+                scope=scope,
+                active=True,
+                authorized=args.authorized,
+                dry_run=True,
+                config_path=args.config,
+            )
+            try:
+                command = adapter.build_command(target, options)
+                adapter.run(command)
+            except (ToolAdapterError, ScopeError, ValueError) as exc:
+                return _handle_exception(exc, args.verbose)
+        for module in selected:
+            if module == "osint":
+                OSINTModule(config_path=args.config, dry_run=True).run(
+                    target,
+                    scope,
+                    confirmed=True,
+                    timeout=args.timeout,
+                )
+            elif module != "scan":
+                print(f"{module}: in-process module; no subprocess argv is configured.")
+        return 0
     try:
         output_directory, database_path = _assessment_paths(args)
         dependency_approver = None
@@ -691,7 +766,11 @@ def _run_assessment(args: argparse.Namespace) -> int:
         orchestrator = AssessmentOrchestrator(
             Database(database_path),
             output_directory,
-            timeout=args.timeout,
+            registry=built_in_registry(
+                network_scan_timeout=Config.load_network_scan_timeout(args.config),
+                tool_config_path=args.config,
+            ),
+            timeout=args.timeout if args.timeout is not None else 3600.0,
             dependency_approver=dependency_approver,
         )
         if not getattr(args, "quiet", False) and sys.stderr.isatty():

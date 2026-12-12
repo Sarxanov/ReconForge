@@ -175,6 +175,79 @@ def test_cli_orchestrator_nmap_flow_needs_no_target_config(tmp_path, capsys):
     assert len(list((tmp_path / "reports").glob("reconforge-*.json"))) == 1
 
 
+def test_assessment_uses_configured_nmap_timeout_by_default(tmp_path, capsys):
+    config = tmp_path / "config.ini"
+    config.write_text("[network.scan]\ntimeout = 900\n")
+    nmap_xml = (
+        '<nmaprun scanner="nmap"><host><status state="up"/>'
+        '<address addr="127.0.0.1" addrtype="ipv4"/>'
+        '<ports><port protocol="tcp" portid="80"><state state="open"/>'
+        '<service name="http"/></port></ports></host></nmaprun>'
+    )
+    calls = [
+        SimpleNamespace(stdout="Nmap version 7.95", stderr=""),
+        SimpleNamespace(stdout=nmap_xml, stderr=""),
+    ]
+    with (
+        patch("reconforge.integrations.nmap.shutil.which", return_value="/usr/bin/nmap"),
+        patch("reconforge.integrations.nmap.subprocess.run", side_effect=calls) as run,
+    ):
+        exit_code = main(
+            [
+                "--config", str(config),
+                "-scan", "127.0.0.1",
+                "--database", str(tmp_path / "history.sqlite3"),
+                "--output-dir", str(tmp_path / "reports"),
+            ]
+        )
+
+    assert exit_code == 0
+    assert "completed" in capsys.readouterr().out
+    assert 899.0 < run.call_args.kwargs["timeout"] <= 900.0
+
+
+def test_assessment_dry_run_prints_nmap_argv_and_never_executes(tmp_path, capsys):
+    with (
+        patch(
+            "reconforge.integrations.tool_adapter.shutil.which",
+            return_value="/usr/bin/nmap",
+        ),
+        patch("reconforge.integrations.tool_adapter.subprocess.run") as run,
+    ):
+        exit_code = main(
+            [
+                "-scan",
+                "127.0.0.1",
+                "--authorized",
+                "--dry-run",
+                "--database",
+                str(tmp_path / "history.sqlite3"),
+            ]
+        )
+
+    assert exit_code == 0
+    output = capsys.readouterr().out
+    assert '["/usr/bin/nmap", "-sV", "--version-light", "-T3", "-oX", "-", "--", "127.0.0.1"]' in output
+    run.assert_not_called()
+
+
+def test_assessment_dry_run_requires_authorization_for_nmap(capsys):
+    assert main(["-scan", "127.0.0.1", "--dry-run"]) == 2
+    assert "--authorized" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", ["doctor", "modules"])
+def test_tool_status_commands_show_missing_install_hint(command, capsys):
+    with patch("reconforge.integrations.tool_adapter.shutil.which", return_value=None):
+        assert main([command]) == 0
+
+    output = capsys.readouterr().out
+    assert "Tool" in output
+    assert "nmap" in output
+    assert "missing" in output
+    assert "Install Nmap" in output
+
+
 def test_local_end_to_end_scan_web_persistence_and_reports(tmp_path, monkeypatch):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
