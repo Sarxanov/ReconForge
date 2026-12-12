@@ -187,7 +187,7 @@ class ReportMetadata:
     )
 
     def __post_init__(self) -> None:
-        if self.format not in {"markdown", "html", "json"} or not self.path.strip():
+        if self.format not in {"markdown", "html", "json", "sarif", "csv"} or not self.path.strip():
             raise ValueError("Report metadata requires a supported format and path")
 
 

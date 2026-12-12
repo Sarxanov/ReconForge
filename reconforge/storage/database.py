@@ -421,7 +421,7 @@ class Database:
     def add_report(self, scan_id: str, report_path: str) -> None:
         report_format = Path(report_path).suffix.lstrip(".").lower()
         report_format = {"md": "markdown"}.get(report_format, report_format)
-        if report_format not in {"markdown", "html", "json"}:
+        if report_format not in {"markdown", "html", "json", "sarif", "csv"}:
             raise ValueError(f"Unsupported report format in path: {report_path}")
         generated_at = datetime.now(timezone.utc).isoformat()
         with self._connection() as connection:

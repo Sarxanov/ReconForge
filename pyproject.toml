@@ -13,7 +13,15 @@ authors = [{name = "Tuncay Sarxanlı"}]
 dependencies = ["defusedxml>=0.7.1", "dnspython>=2.6", "rich>=13.7"]
 
 [project.optional-dependencies]
-test = ["mypy>=1.10", "pytest>=7.0", "ruff>=0.8", "types-defusedxml>=0.7"]
+test = [
+    "bandit>=1.7",
+    "hypothesis>=6.100",
+    "mypy>=1.10",
+    "pip-audit>=2.7",
+    "pytest>=7.0",
+    "ruff>=0.8",
+    "types-defusedxml>=0.7",
+]
 
 [tool.setuptools.packages.find]
 include = ["reconforge*"]
@@ -27,3 +35,11 @@ markers = ["integration: optional tests requiring locally installed tools"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["SIM117"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+warn_unused_configs = true
+
+[tool.bandit]
+exclude_dirs = ["tests", ".venv"]

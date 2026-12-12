@@ -41,6 +41,7 @@ from .models import (
     ScanResult,
     Severity,
 )
+from .normalizers import PayloadNormalizer
 from .outcomes import assessment_status
 from .registry import ModuleRegistry, built_in_registry
 from .scope import ScopeManager, normalize_target
@@ -432,6 +433,13 @@ class AssessmentOrchestrator:
                     for observation in assessment.observations
                 ),
             )
+        return self._finalize_assessment(assessment, selected)
+
+    def _finalize_assessment(
+        self,
+        assessment: ScanResult,
+        selected: tuple[str, ...],
+    ) -> ScanResult:
         selected_results = [
             item for item in assessment.module_results if item.module in selected
         ]
@@ -440,7 +448,6 @@ class AssessmentOrchestrator:
             selected,
             denied_dependencies=assessment.metadata["denied_dependencies"],
         )
-
         scan_result = next(
             (item for item in assessment.module_results if item.module == "scan"), None
         )
@@ -449,14 +456,25 @@ class AssessmentOrchestrator:
             assessment.start_time, assessment.end_time
         )
         self._stamp_assets(assessment)
-        correlated = CorrelationEngine().correlate(assessment)
-        assessment.relationships.extend(correlated)
+        assessment.relationships.extend(CorrelationEngine().correlate(assessment))
         if scan_result and scan_result.status in {"completed", "partial"}:
             self._add_network_history(assessment)
         report_status = self._generate_reports(assessment)
         assessment.module_results.append(report_status)
         if report_status.status != "completed" and assessment.status == "completed":
             assessment.status = "partial"
+        self._refresh_report_status(assessment, report_status)
+        self.database.save_scan(
+            assessment,
+            report_paths=[item.path for item in assessment.report_metadata],
+        )
+        return assessment
+
+    def _refresh_report_status(
+        self,
+        assessment: ScanResult,
+        report_status: ModuleResult,
+    ) -> None:
         assessment.end_time = _now()
         assessment.metadata["duration_ms"] = _elapsed_ms(
             assessment.start_time, assessment.end_time
@@ -493,11 +511,6 @@ class AssessmentOrchestrator:
             )
             if assessment.status == "completed":
                 assessment.status = "partial"
-        self.database.save_scan(
-            assessment,
-            report_paths=[item.path for item in assessment.report_metadata],
-        )
-        return assessment
 
     def _select_endpoints(
         self, name, target, is_url, selected, assessment
@@ -609,6 +622,11 @@ class AssessmentOrchestrator:
         raise ValueError(f"Unknown module: {name}")
 
     def _normalize_payload(self, name, payload, target, assessment_id):
+        return PayloadNormalizer(self._normalize_payload_legacy).normalize(
+            name, payload, target, assessment_id
+        )
+
+    def _normalize_payload_legacy(self, name, payload, target, assessment_id):
         if isinstance(payload, EndpointBatch):
             result = ScanResult(scan_type=name, targets=[target])
             endpoint_results = []
@@ -643,7 +661,7 @@ class AssessmentOrchestrator:
                     )
                 if outcome.error:
                     continue
-                normalized = self._normalize_payload(
+                normalized = self._normalize_payload_legacy(
                     name, outcome.payload, target, assessment_id
                 )
                 _merge_results(result, normalized)
@@ -935,6 +953,11 @@ class AssessmentOrchestrator:
                         "confidence": match.confidence,
                         "verification_status": match.verification_status,
                         "source": match.source,
+                        "cpe": match.cpe,
+                        "known_exploited": match.known_exploited,
+                        "kev_date": match.kev_date,
+                        "epss_score": match.epss_score,
+                        "epss_percentile": match.epss_percentile,
                     },
                 )
                 result.findings.append(

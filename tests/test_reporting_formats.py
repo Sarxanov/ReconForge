@@ -9,6 +9,7 @@ from reconforge.core.models import (
     Severity,
 )
 from reconforge.reporter import generate_report, write_report
+from reconforge.reporting.exports import generate_csv, generate_sarif
 from reconforge.reporting.html import generate_html_report
 from reconforge.reporting.json_report import generate_json_report
 
@@ -57,6 +58,32 @@ def test_all_formats_include_common_result_and_html_escapes_untrusted_data(tmp_p
     destination = write_report("body", tmp_path, "one.md")
     assert destination.read_text() == "body"
     assert destination.stat().st_mode & 0o077 == 0
+
+
+def test_sarif_and_csv_exports_are_machine_readable():
+    scan = ScanResult(
+        scan_id="export-test",
+        findings=[
+            Finding(
+                "finding-1",
+                "Potential issue",
+                "Observed condition",
+                Severity.HIGH,
+                "test",
+                "example.test",
+                "proof",
+                "Remediation",
+                references=["https://example.test/reference"],
+            )
+        ],
+    )
+    sarif = json.loads(generate_sarif(scan))
+    assert sarif["version"] == "2.1.0"
+    assert sarif["runs"][0]["results"][0]["ruleId"] == "finding-1"
+    assert sarif["runs"][0]["results"][0]["level"] == "error"
+    csv_export = generate_csv(scan)
+    assert "id,title,severity" in csv_export
+    assert "finding-1,Potential issue,high" in csv_export
 
 
 def test_report_write_rejects_path_components_and_overwrite(tmp_path):

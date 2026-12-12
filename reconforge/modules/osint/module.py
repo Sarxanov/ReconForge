@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 from ...core.exceptions import ScopeError
 from ...core.scope import ScopeManager
-from .provider import OSINTProviderResult, PublicDNSProvider
+from .provider import CrtShProvider, OSINTProviderResult
 
 
 @dataclass
@@ -28,11 +28,11 @@ class OSINTInspectionResult:
 class OSINTModule:
     name = "osint.public"
     version = "3.1"
-    description = "Experimental passive-provider adapter; no active public-source collection."
+    description = "Passive certificate-transparency collection without active target probing."
     category = "osint"
 
     def __init__(self, providers=None) -> None:
-        self.providers = list(providers or (PublicDNSProvider(),))
+        self.providers = list(providers or (CrtShProvider(),))
 
     def run(
         self,
@@ -57,7 +57,10 @@ class OSINTModule:
                         errors=[str(exc) or exc.__class__.__name__],
                     )
                 )
-        status = "no_data" if any(
-            provider.status not in {"available", "completed"} for provider in providers
-        ) else "completed"
+        failed = any(
+            provider.status not in {"available", "completed"}
+            for provider in providers
+        )
+        has_observations = any(provider.observations for provider in providers)
+        status = "no_data" if failed or not has_observations else "completed"
         return OSINTInspectionResult(target=canonical, providers=providers, status=status)

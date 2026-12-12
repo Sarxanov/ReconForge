@@ -48,6 +48,20 @@ See [docs/architecture.md](docs/architecture.md) for the responsibility boundari
 The positional CLI and orchestrator are implemented for the currently available modules. See
 [docs/modules.md](docs/modules.md) for implemented and unavailable module status.
 
+## Example output
+
+```text
+$ reconforge-scope -web -tls lab.example.test
+MODULE       STATUS      OBSERVATIONS
+web          completed   12
+tls          completed   1
+
+TLS: TLSv1.3 / TLS_AES_256_GCM_SHA384 (256-bit)
+Certificate expires: Jan  1 00:00:00 2035 GMT
+Saved assessment: 4d48a6eb...
+Reports: reconforge-4d48a6eb.md, reconforge-4d48a6eb.json
+```
+
 ## Requirements and installation
 
 - Python 3.10 or newer
@@ -127,6 +141,7 @@ assessment workflow does not use target lists from configuration.
 - **Markdown** includes assessment metadata, scope, summary statistics, assets, open services, web/DNS/TLS results, findings, module execution, recommendations, limitations, and evidence provenance.
 - **HTML** is an explicit export option (`reconforge-scope report ... --format html`), with escaped untrusted data and no remote scripts, stylesheets, or fonts.
 - **JSON** serializes the shared model with stable field names, enum values, nulls, and ISO 8601 timestamps.
+- **SARIF** and **CSV** are available through `reconforge-scope report <scan-id> --format sarif|csv`.
 - Reports include module status/duration, evidence-backed normalized observations, sanitized cookie attributes, DNS record/query status, TLS SAN/validation details, and network history comparisons when a prior matching assessment exists.
 - SQLite defaults to `~/.local/share/reconforge/history.sqlite3`; use `--database` to select another path. Reports are written under `reports` by default; use `--output-dir` to change it.
 - Missing assets/services in a later scan are described as “no longer observed,” not as confirmed removals.

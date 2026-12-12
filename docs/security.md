@@ -29,3 +29,8 @@ No exploitation, brute-force, credential attacks, evasion, persistence, or secur
 TLS verification errors can prevent retrieval of the complete peer certificate; such failures are not mislabeled as confirmed certificate findings. Chain length is only available on Python runtimes exposing the verified-chain API; trust validation still uses the platform SSL context. The implementation does not separately probe TLS 1.0/1.1 support. DNS queries cover only A, AAAA, CNAME, MX, NS, TXT, and SOA for the supplied name; there is no subdomain enumeration or recursive follow-up. Explicit hostname scope permits the current validated DNS answers for that exact hostname; the transport pins those answers rather than resolving again during connect.
 
 Results are observations, not proof of exploitability. A host absent from a later scan may simply have been unavailable. Confirm findings independently before making risk or remediation decisions.
+
+Public OSINT collection is limited to passive crt.sh certificate-transparency
+queries. VULN uses exact CPE names, reads `NVD_API_KEY` from the environment,
+caches NVD responses in a local SQLite database, and enriches matches from CISA
+KEV and EPSS. CPE matches remain potential and are not confirmed vulnerabilities.

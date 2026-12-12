@@ -42,6 +42,7 @@ from .modules.security.checks import attach_http_evidence
 from .modules.web.dns import resolve_authorized_target
 from .modules.web.tls import inspect_tls
 from .reporter import generate_report, write_report
+from .reporting.exports import generate_csv, generate_sarif
 from .reporting.html import generate_html_report
 from .reporting.json_report import generate_json_report
 from .storage.database import Database
@@ -67,7 +68,11 @@ def _add_maintenance_commands(
     analyze = commands.add_parser("analyze", help="Import Nmap XML and generate a report.")
     analyze.add_argument("-i", "--input", required=True, help="Path to Nmap XML input.")
     analyze.add_argument("-o", "--output", help="Report directory (defaults to configured output directory).")
-    analyze.add_argument("--format", choices=("markdown", "html", "json"), default="markdown")
+    analyze.add_argument(
+        "--format",
+        choices=("markdown", "html", "json", "sarif", "csv"),
+        default="markdown",
+    )
     analyze.add_argument("--url", action="append", default=[], help="Explicit in-scope URL for optional HTTP inspection.")
     analyze.add_argument("--http", action="store_true", help="Opt in to inspection of supplied --url values.")
     analyze.add_argument("--timeout", type=float, default=10.0, help="HTTP timeout in seconds.")
@@ -90,7 +95,11 @@ def _add_maintenance_commands(
 
     report = commands.add_parser("report", help="Render a saved assessment in Markdown, HTML, or JSON.")
     report.add_argument("scan_id", help="Assessment identifier from `reconforge history`.")
-    report.add_argument("--format", choices=("markdown", "html", "json"), default="markdown")
+    report.add_argument(
+        "--format",
+        choices=("markdown", "html", "json", "sarif", "csv"),
+        default="markdown",
+    )
     report.add_argument("-o", "--output", help="Report directory (defaults to configured output directory).")
     report.add_argument("--force", action="store_true", help="Overwrite an existing report.")
 
@@ -231,11 +240,83 @@ def build_maintenance_parser() -> argparse.ArgumentParser:
     return build_parser()
 
 
+def _run_maintenance_info(args, config, emit) -> int:
+    if args.command == "config":
+        if args.config_action == "init":
+            destination = config.initialize_file()
+            emit(f"Configuration created: {destination}")
+        elif args.config_action == "validate":
+            emit(f"Configuration is valid: {config.path}")
+        else:
+            emit(f"Path: {config.path}")
+            emit(f"Authorized targets: {', '.join(config.targets)}")
+            emit(f"Output directory: {config.output_directory}")
+            emit(f"Database: {config.database_path}")
+            emit(f"Network enabled: {str(config.network_enabled).lower()}")
+            emit(f"Web enabled: {str(config.web_enabled).lower()}")
+        return 0
+
+    if args.command == "doctor":
+        emit("RECONFORGE")
+        emit(f"SCOPED RECONNAISSANCE AND ASSESSMENT · v{__version__}")
+        emit(f"Python: {sys.version.split()[0]}")
+        emit(
+            f"Configuration: {config.path} "
+            f"({'present' if config.path.exists() else 'defaults in use'})"
+        )
+        try:
+            version = NmapIntegration().detect()
+            emit(f"Nmap: {version.version}")
+        except NmapError as exc:
+            emit(f"Nmap: unavailable ({exc})")
+            emit("XML import, web inspection, and report features remain available.")
+        return 0
+
+    registry = built_in_registry(config)
+    if getattr(args, "info", None):
+        short = args.info.lower()
+        aliases = {
+            "scan": "network.scan",
+            "web": "web.inspect",
+            "dns": "web.dns",
+            "tls": "web.tls",
+            "osint": "osint.public",
+            "vuln": "vuln.intelligence",
+            "map": "map.graph",
+        }
+        entry = registry.get(aliases.get(short, short))
+        metadata = entry.metadata
+        emit(f"Name: {short}")
+        emit(f"Implementation: {metadata.name}")
+        emit(f"Version: {metadata.version}")
+        emit(f"Description: {metadata.description}")
+        emit(f"Dependencies: {', '.join(metadata.dependencies) or 'none'}")
+        emit(f"Supported targets: {', '.join(metadata.supported_targets)}")
+        emit(f"Required inputs: {', '.join(metadata.required_inputs) or 'none'}")
+        emit(f"Provided outputs: {', '.join(metadata.provided_outputs) or 'none'}")
+        emit(f"Execution mode: {metadata.execution_mode}")
+        emit(f"Default timeout: {metadata.default_timeout}s")
+        emit(f"Enabled: {str(entry.enabled).lower()}")
+        return 0
+    for entry in registry.entries():
+        module = entry.module
+        emit(
+            f"{module.name:<18} {module.category:<10} "
+            f"{'enabled' if entry.enabled else 'disabled':<8} "
+            f"v{module.version} — {module.description}"
+        )
+    return 0
+
+
 def _render(scan: ScanResult, fmt: str, http_results=()) -> str:
     if fmt == "html":
         return generate_html_report(scan)
     if fmt == "json":
         return generate_json_report(scan)
+    if fmt == "sarif":
+        return generate_sarif(scan)
+    if fmt == "csv":
+        return generate_csv(scan)
     return generate_report(scan, http_results)
 
 
@@ -246,7 +327,13 @@ def _write_assessment_report(
     force: bool,
     http_results=(),
 ) -> Path:
-    extension = {"markdown": "md", "html": "html", "json": "json"}[fmt]
+    extension = {
+        "markdown": "md",
+        "html": "html",
+        "json": "json",
+        "sarif": "sarif",
+        "csv": "csv",
+    }[fmt]
     directory = output or "reports"
     return write_report(
         _render(scan, fmt, http_results),
@@ -268,69 +355,8 @@ def _run_maintenance(args: argparse.Namespace) -> int:
     config = Config.load(args.config)
     database = Database(config.database_path)
 
-    if args.command == "config":
-        if args.config_action == "init":
-            destination = config.initialize_file()
-            emit(f"Configuration created: {destination}")
-        elif args.config_action == "validate":
-            emit(f"Configuration is valid: {config.path}")
-        else:
-            emit(f"Path: {config.path}")
-            emit(f"Authorized targets: {', '.join(config.targets)}")
-            emit(f"Output directory: {config.output_directory}")
-            emit(f"Database: {config.database_path}")
-            emit(f"Network enabled: {str(config.network_enabled).lower()}")
-            emit(f"Web enabled: {str(config.web_enabled).lower()}")
-        return 0
-
-    if args.command == "doctor":
-        emit("RECONFORGE")
-        emit(f"SCOPED RECONNAISSANCE AND ASSESSMENT · v{__version__}")
-        emit(f"Python: {sys.version.split()[0]}")
-        emit(f"Configuration: {config.path} ({'present' if config.path.exists() else 'defaults in use'})")
-        try:
-            version = NmapIntegration().detect()
-            emit(f"Nmap: {version.version}")
-        except NmapError as exc:
-            emit(f"Nmap: unavailable ({exc})")
-            emit("XML import, web inspection, and report features remain available.")
-        return 0
-
-    if args.command == "modules":
-        registry = built_in_registry(config)
-        if getattr(args, "info", None):
-            short = args.info.lower()
-            aliases = {
-                "scan": "network.scan",
-                "web": "web.inspect",
-                "dns": "web.dns",
-                "tls": "web.tls",
-                "osint": "osint.public",
-                "vuln": "vuln.intelligence",
-                "map": "map.graph",
-            }
-            entry = registry.get(aliases.get(short, short))
-            metadata = entry.metadata
-            emit(f"Name: {short}")
-            emit(f"Implementation: {metadata.name}")
-            emit(f"Version: {metadata.version}")
-            emit(f"Description: {metadata.description}")
-            emit(f"Dependencies: {', '.join(metadata.dependencies) or 'none'}")
-            emit(f"Supported targets: {', '.join(metadata.supported_targets)}")
-            emit(f"Required inputs: {', '.join(metadata.required_inputs) or 'none'}")
-            emit(f"Provided outputs: {', '.join(metadata.provided_outputs) or 'none'}")
-            emit(f"Execution mode: {metadata.execution_mode}")
-            emit(f"Default timeout: {metadata.default_timeout}s")
-            emit(f"Enabled: {str(entry.enabled).lower()}")
-            return 0
-        for entry in registry.entries():
-            module = entry.module
-            emit(
-                f"{module.name:<18} {module.category:<10} "
-                f"{'enabled' if entry.enabled else 'disabled':<8} "
-                f"v{module.version} — {module.description}"
-            )
-        return 0
+    if args.command in {"config", "doctor", "modules"}:
+        return _run_maintenance_info(args, config, emit)
 
     if args.command == "inspect-http":
         if not config.web_enabled:
