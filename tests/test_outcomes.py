@@ -76,7 +76,26 @@ def test_markdown_and_json_report_denial_as_coverage_not_operational_error():
                     "reason": "Technology evidence is unavailable.",
                     "approved": False,
                 }
-            ]
+            ],
+            "dependency_decisions": [
+                {
+                    "requesting_module": "vuln.intelligence",
+                    "required_module": "web.inspect",
+                    "status": "denied",
+                    "source": "non_interactive_default",
+                    "reason": "Technology evidence is unavailable.",
+                    "evidence_ids": [],
+                    "assessment_id": "assessment-1",
+                    "target": "example.test",
+                },
+                {
+                    "requesting_module": "fixture",
+                    "required_module": "fixture.optional",
+                    "status": "unavailable",
+                    "source": "registry",
+                    "reason": "No implementation is registered.",
+                },
+            ],
         },
     )
 
@@ -89,9 +108,14 @@ def test_markdown_and_json_report_denial_as_coverage_not_operational_error():
     assert "Technology evidence is unavailable." in markdown
     assert "Operational errors: **0**." in markdown
     assert "was explicitly denied" in html
+    assert "is unavailable" in html
     assert "Technology evidence is unavailable." in html
+    assert "is unavailable" in markdown
     assert encoded["metadata"]["operational_error_count"] == 0
     assert any(item["status"] == "denied" for item in encoded["module_results"])
+    decision = encoded["metadata"]["dependency_decisions"][0]
+    assert decision["source"] == "non_interactive_default"
+    assert decision["assessment_id"] == "assessment-1"
     assert "Dependency denied:" in next(
         item["error"] for item in encoded["module_results"] if item["status"] == "denied"
     )
@@ -135,5 +159,14 @@ def test_denied_dependency_assessment_is_partial_not_failed(tmp_path):
 
     assert result.status == "partial"
     denied = next(item for item in result.module_results if item.status == "denied")
+    assert {item.module for item in result.module_results if item.status == "denied"} == {
+        "web",
+        "vuln",
+    }
+    assert "vuln" not in {
+        item.module
+        for item in result.module_results
+        if item.status in {"completed", "partial", "failed"}
+    }
     assert module_error_text(denied, operational_errors(result)) == ""
     assert operational_errors(result) == []

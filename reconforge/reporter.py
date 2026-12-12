@@ -408,11 +408,13 @@ def generate_report(
             )
         elif module.status == "skipped":
             limitations.append(
-                f"**{module.module}**: {module_status_description(module.status)}"
+                f"**{module.module}**: {module_status_description(module.status)} "
+                f"{module.error}".rstrip()
             )
         elif module.status == "unavailable":
             limitations.append(
-                f"**{module.module}**: {module_status_description(module.status)}"
+                f"**{module.module}**: {module_status_description(module.status)} "
+                f"{module.error}".rstrip()
             )
         elif module.status == "not_applicable":
             limitations.append(
@@ -427,14 +429,22 @@ def generate_report(
         lines.extend(f"- {_cell(item)}" for item in dict.fromkeys(limitations))
     else:
         lines.append("No additional coverage limitations were recorded.")
-    for dependency in scan.metadata.get("denied_dependencies", []):
+    coverage_status = {
+        "denied": "was explicitly denied",
+        "unavailable": "is unavailable",
+        "disabled": "is disabled",
+    }
+    for dependency in scan.metadata.get("dependency_decisions", []):
         if not isinstance(dependency, dict):
+            continue
+        state = coverage_status.get(str(dependency.get("status") or ""))
+        if not state:
             continue
         requesting = _cell(dependency.get("requesting_module") or "module")
         required = _cell(dependency.get("required_module") or "dependency")
         reason = _cell(dependency.get("reason") or "No reason recorded")
         lines.append(
-            f"- Dependency {required} requested by {requesting} was explicitly denied: {reason}"
+            f"- Dependency {required} requested by {requesting} {state}: {reason}"
         )
     lines.extend(["", "## 14. Evidence and Provenance", ""])
     evidence_by_id = {item.id: item for item in scan.evidence}

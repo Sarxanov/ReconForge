@@ -113,9 +113,12 @@ the target scope for DNS or network scans.
 
 Built-in modules: `-scan`, `-web`, `-dns`, `-tls`, `-osint`, `-vuln`, and
 `-map`. A module failure is isolated from independent modules. Selecting
-`-vuln` without `-web` requests approval for WEB when technology evidence is
-missing. Use `--approve-dependencies` to approve it explicitly or
-`--non-interactive` to deny all additional modules safely.
+`-vuln` without `-web` requests WEB when complete, valid, current-scope
+technology/version evidence is unavailable. Use `--approve-dependencies` to
+approve added modules explicitly or `--non-interactive` to default to denial.
+A denied, unavailable, or disabled required dependency is not executed, and
+the module requiring it is also withheld. Decisions and evidence references
+are recorded; reports present these states as coverage limitations.
 
 Offline Nmap XML import and history maintenance remain available through
 `reconforge analyze --input scan.xml`, `history`, `assets`, `compare`, and
