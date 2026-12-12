@@ -67,7 +67,8 @@ def cpe_name(technology: str, version: str) -> str:
 
 def _read_json(url: str, timeout: float, headers: dict[str, str]) -> dict:
     request = Request(url, headers=headers)
-    with urlopen(request, timeout=timeout) as response:
+    # Callers currently pass fixed HTTPS intelligence endpoints.
+    with urlopen(request, timeout=timeout) as response:  # nosec B310
         payload = json.loads(response.read(2_000_000).decode("utf-8"))
     if not isinstance(payload, dict):
         raise TypeError("Provider returned a non-object JSON response")

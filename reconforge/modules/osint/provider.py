@@ -42,7 +42,8 @@ class CrtShProvider:
             headers={"User-Agent": "ReconForge/3.1 (authorized assessment)"},
         )
         try:
-            with urlopen(request, timeout=10.0) as response:
+            # The URL is fixed HTTPS; only the target query parameter is encoded.
+            with urlopen(request, timeout=10.0) as response:  # nosec B310
                 payload = json.loads(response.read(2_000_000).decode("utf-8"))
         except Exception as exc:  # noqa: BLE001
             return OSINTProviderResult(

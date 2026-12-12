@@ -18,7 +18,8 @@ IPAddress = IPv4Address | IPv6Address
 
 def _warn_for_special_address(address: IPAddress) -> None:
     if address in {
-        ip_address("0.0.0.0"),
+        # This is a membership check for a special-purpose address, not a socket bind.
+        ip_address("0.0.0.0"),  # nosec B104
         ip_address("255.255.255.255"),
         ip_address("169.254.169.254"),
     }:

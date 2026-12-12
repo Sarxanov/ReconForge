@@ -126,6 +126,20 @@ def test_keyboard_interrupt_has_consistent_exit_code(monkeypatch, capsys):
     assert "interrupted" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    "target",
+    [
+        "0x7f.1",
+        "2130706433",
+        "::ffff:127.0.0.1",
+        "http://good.com@evil.com/",
+    ],
+)
+def test_invalid_scope_target_is_rejected_without_module_flag(target, capsys):
+    assert main([target]) == 2
+    assert "Error:" in capsys.readouterr().err
+
+
 def test_cli_orchestrator_nmap_flow_needs_no_target_config(tmp_path, capsys):
     nmap_xml = (
         '<nmaprun scanner="nmap"><host><status state="up"/>'

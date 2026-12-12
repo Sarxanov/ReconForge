@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import math
 import ssl
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from http.client import HTTPConnection, HTTPException, HTTPResponse
 from time import monotonic
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler
+
+from defusedxml import ElementTree as ET
+from defusedxml.common import DefusedXmlException
 
 from .core.exceptions import ScopeError
 from .core.models import Finding
@@ -547,7 +549,7 @@ def _inspect_public_metadata(
                     for element in root.iter()
                 )
                 item.update({"available": True, "location_count": locations})
-            except ET.ParseError:
+            except (ET.ParseError, DefusedXmlException):
                 item.update({"available": True, "parse_status": "invalid_xml"})
         results[filename] = item
     return results

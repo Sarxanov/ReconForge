@@ -632,13 +632,13 @@ def _run_assessment(args: argparse.Namespace) -> int:
             args.verbose,
         )
     selected = _select_modules(args)
-    if not selected:
-        print(
-            "Choose one or more module flags and a single positional target; use "
-            "`reconforge -h` for examples."
-        )
-        return 0
     if not args.target:
+        if not selected:
+            print(
+                "Choose one or more module flags and a single positional target; use "
+                "`reconforge -h` for examples."
+            )
+            return 0
         print("Error: a positional target is required for the selected module(s).", file=sys.stderr)
         return 2
     try:
@@ -660,6 +660,12 @@ def _run_assessment(args: argparse.Namespace) -> int:
             target = scope.validate_target(identity.canonical, resolve=False)
     except ScopeError as exc:
         return _handle_exception(exc, args.verbose)
+    if not selected:
+        print(
+            "Choose one or more module flags and a single positional target; use "
+            "`reconforge -h` for examples."
+        )
+        return 0
     try:
         output_directory, database_path = _assessment_paths(args)
         dependency_approver = None
