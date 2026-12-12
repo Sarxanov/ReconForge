@@ -42,13 +42,24 @@ scheme, port, path, and query are preserved during inspection, but query values
 are omitted from persisted report targets. Use `--no-color` to disable Rich
 styling; piped output is plain text.
 
-## ASK dependency behavior
+## Dependency approval behavior
 
-Selecting `-vuln` without `-web` requests approval before WEB executes. A TTY
-prompt asks separately and defaults to denial. Use
-`--approve-dependencies` to approve suggested modules explicitly, or
-`--non-interactive` to deny them safely in automation. A denied dependency does
-not stop VULN or unrelated modules and is recorded in the assessment report.
+Selecting `-vuln` without `-web` checks whether current-assessment evidence
+already satisfies its technology and version input. Only evidence tied to a
+valid asset and supporting evidence record, matching the target and explicit
+scope, can satisfy the requirement. Otherwise WEB is requested as an additional
+module. A TTY prompt asks separately and defaults to denial. Use
+`--approve-dependencies` to explicitly approve suggested modules, or
+`--non-interactive` to default to denial in automation. A denied, unavailable,
+or disabled dependency is not executed, and a module that requires it is not
+run without its input. Independent selected modules continue. Decisions,
+including their source and evidence references, are included in assessment
+metadata and JSON; reports describe them as coverage limitations.
+
+Dependencies are declared by canonical module identifiers in registry metadata.
+The resolver plans transitive requirements and prevents duplicate execution.
+Approval is required for every added dependency; an explicitly selected
+dependency does not generate a redundant request.
 
 ```bash
 reconforge-scope -vuln lab.example.test --approve-dependencies

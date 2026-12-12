@@ -21,7 +21,7 @@ class PayloadNormalizer:
     ) -> Any:
         normalizer = getattr(self, f"_normalize_{name}", None)
         if normalizer is None:
-            raise TypeError(f"Unknown payload normalizer: {name}")
+            return self._legacy_normalizer(name, payload, target, assessment_id)
         return normalizer(payload, target, assessment_id)
 
     def _normalize_scan(self, payload, target, assessment_id):

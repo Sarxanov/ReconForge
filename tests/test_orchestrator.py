@@ -15,7 +15,7 @@ from reconforge.core.models import (
     ScanResult,
 )
 from reconforge.core.orchestrator import AssessmentOrchestrator
-from reconforge.core.registry import ModuleRegistry
+from reconforge.core.registry import ModuleMetadata, ModuleRegistry
 from reconforge.core.scope import ScopeManager
 from reconforge.http_inspector import HttpInspectionResult
 from reconforge.integrations.nmap import NmapIntegration
@@ -243,10 +243,30 @@ def test_network_evidence_selects_nonstandard_web_and_tls_endpoints_independentl
 ):
     web = EndpointWebModule()
     tls = EndpointTLSModule()
+    registry = ModuleRegistry()
+    registry.register(EvidenceNetworkModule())
+    registry.register(
+        web,
+        metadata=ModuleMetadata(
+            web.name,
+            web.version,
+            web.description,
+            execution_after=("network.scan",),
+        ),
+    )
+    registry.register(
+        tls,
+        metadata=ModuleMetadata(
+            tls.name,
+            tls.version,
+            tls.description,
+            execution_after=("network.scan",),
+        ),
+    )
     orchestrator = AssessmentOrchestrator(
         Database(tmp_path / "history.sqlite3"),
         tmp_path / "reports",
-        registry=_registry(EvidenceNetworkModule(), web, tls),
+        registry=registry,
     )
 
     result = orchestrator.run(
@@ -285,6 +305,18 @@ def test_scope_is_mandatory_but_no_confirmation_gate_and_rejects_out_of_scope(tm
             confirmed=True,
             scope=ScopeManager(["192.0.2.0/24"]),
         )
+
+
+def test_dependency_audit_metadata_uses_sanitized_url_target(tmp_path):
+    result = AssessmentOrchestrator(
+        Database(tmp_path / "history.sqlite3"),
+        tmp_path / "reports",
+        dependency_approver=lambda _request: False,
+    ).run("https://example.test/private?token=fixture-secret", ["vuln"])
+
+    decision = result.metadata["dependency_decisions"][0]
+    assert decision["target"] == "https://example.test/private"
+    assert "fixture-secret" not in result.to_json()
 
 
 def test_missing_nmap_dependency_is_reported_without_crashing_other_modules(

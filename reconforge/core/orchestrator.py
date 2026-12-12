@@ -7,7 +7,7 @@ import json
 import logging
 import math
 from collections.abc import Iterable, MutableSequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from ipaddress import ip_network
@@ -43,22 +43,14 @@ from .models import (
 )
 from .normalizers import PayloadNormalizer
 from .outcomes import assessment_status
-from .registry import ModuleRegistry, built_in_registry
+from .registry import ModuleEntry, ModuleRegistry, built_in_registry
 from .scope import ScopeManager, normalize_target
 
 logger = logging.getLogger(__name__)
 
 MAX_ENDPOINTS_PER_MODULE = 20
-MODULES = ("scan", "web", "dns", "tls", "osint", "vuln", "map")
-MODULE_ENTRY_NAMES = {
-    "scan": "network.scan",
-    "web": "web.inspect",
-    "dns": "web.dns",
-    "tls": "web.tls",
-    "osint": "osint.public",
-    "vuln": "vuln.intelligence",
-    "map": "map.graph",
-}
+_BUILTIN_REGISTRY = built_in_registry()
+MODULES = _BUILTIN_REGISTRY.aliases()
 
 
 @dataclass
@@ -98,6 +90,15 @@ class EndpointBatch:
         return "completed"
 
 
+@dataclass
+class ModuleTask:
+    started_at: str
+    entry: ModuleEntry | None = None
+    endpoints: list[str] | None = None
+    future: Future[object] | None = None
+    immediate_result: ModuleResult | None = None
+
+
 class AssessmentOrchestrator:
     """Validate a per-run target, isolate module failures, and save reports."""
 
@@ -132,10 +133,27 @@ class AssessmentOrchestrator:
         scope: ScopeManager | None = None,
     ) -> ScanResult:
         """Execute selected modules independently for a single authorized target."""
-        selected = tuple(dict.fromkeys(selected_modules))
-        if not selected or any(name not in MODULES for name in selected):
+        requested = tuple(dict.fromkeys(selected_modules))
+        if not requested:
             raise ValueError("At least one known assessment module must be selected")
-        selected = tuple(sorted(selected, key=MODULES.index))
+        selected: list[str] = []
+        unavailable_selected: list[str] = []
+        for name in requested:
+            try:
+                selected.append(
+                    self.registry.alias_for(self.registry.canonical_name(name))
+                )
+            except KeyError:
+                try:
+                    unavailable_selected.append(
+                        _BUILTIN_REGISTRY.alias_for(
+                            _BUILTIN_REGISTRY.canonical_name(name)
+                        )
+                    )
+                except KeyError as exc:
+                    raise ValueError(
+                        "At least one known assessment module must be selected"
+                    ) from exc
         scope = scope or ScopeManager([target])
         identity = normalize_target(target)
         if identity.is_url:
@@ -151,164 +169,124 @@ class AssessmentOrchestrator:
             targets=[assessment_target],
             start_time=started,
         )
-        approved_modules, dependency_decisions = self.dependency_resolver.resolve(
+        plan = self.dependency_resolver.plan(
             selected,
-            assessment.observations,
+            scan=assessment,
+            target=assessment_target,
+            scope=scope,
         )
-        assessment.metadata["selected_modules"] = list(selected)
-        assessment.metadata["approved_dependency_modules"] = list(approved_modules)
-        assessment.metadata["denied_dependencies"] = [
-            {
-                "requesting_module": decision.request.requesting_module,
-                "required_module": decision.request.required_module,
-                "reason": decision.request.reason,
-                "approved": decision.approved,
-            }
-            for decision in dependency_decisions
-            if not decision.approved
+        execution_modules = plan.execution_order
+        requested_aliases = tuple(dict.fromkeys((*selected, *unavailable_selected)))
+        assessment.metadata["selected_modules"] = list(requested_aliases)
+        assessment.metadata["approved_dependency_modules"] = list(
+            plan.approved_modules
+        )
+        assessment.metadata["dependency_decisions"] = [
+            decision.to_dict() for decision in plan.decisions
         ]
-        if dependency_decisions:
-            denied_names = sorted(
-                {
-                    decision.request.required_module
-                    for decision in dependency_decisions
-                    if not decision.approved
-                }
+        assessment.metadata["denied_dependencies"] = [
+            decision.to_dict()
+            for decision in plan.decisions
+            if decision.status == "denied"
+        ]
+        self._record_dependency_states(assessment, plan)
+        for alias in unavailable_selected:
+            assessment.module_results.append(
+                ModuleResult(
+                    alias,
+                    "unavailable",
+                    started_at=_now(),
+                    ended_at=_now(),
+                    error=f"No implementation is registered for module {alias}.",
+                )
             )
-            for denied_name in denied_names:
-                request = next(
-                    decision.request
-                    for decision in dependency_decisions
-                    if decision.request.required_module == denied_name
-                    and not decision.approved
-                )
-                assessment.module_results.append(
-                    ModuleResult(
-                        module=denied_name,
-                        status="denied",
-                        started_at=_now(),
-                        ended_at=_now(),
-                        error=f"Dependency denied: {request.reason}",
-                    )
-                )
 
         executor = ThreadPoolExecutor(
-            max_workers=min(4, max(1, len(selected)))
+            max_workers=min(4, max(1, len(execution_modules)))
         )
-        independent_futures = {}
-        for module in ("scan", "dns", "osint"):
-            if module not in selected:
-                continue
-            if module == "dns" and identity.is_ip:
-                continue
-            try:
-                entry = self.registry.get(MODULE_ENTRY_NAMES[module])
-            except KeyError:
-                continue
-            if not entry.enabled:
-                continue
-            independent_futures[module] = executor.submit(
-                self._run_module,
-                module,
-                entry.module,
-                canonical_target,
-                scope,
-                None,
-                assessment=assessment,
+        tasks: dict[str, ModuleTask] = {}
+        pending = set(execution_modules)
+        completed: set[str] = set()
+        execution_order = list(execution_modules)
+
+        def schedule_ready() -> None:
+            ready = self._ready_modules(
+                pending,
+                completed,
+                execution_order,
+                plan,
             )
-        if approved_modules:
-            selected = tuple(
-                dict.fromkeys(
-                    [*selected, *approved_modules]
+            serial = [
+                alias for alias in ready
+                if self.registry.get(alias).metadata.execution_mode == "serial"
+            ]
+            if serial:
+                active_tasks = any(
+                    task.future is not None and not task.future.done()
+                    for task in tasks.values()
                 )
-            )
-            selected = tuple(sorted(selected, key=MODULES.index))
-
-        for module in selected:
-            module_started = _now()
-            entry_name = MODULE_ENTRY_NAMES.get(module)
-            if entry_name is None:
-                assessment.module_results.append(
-                    ModuleResult(
-                        module=module,
-                        status="unavailable",
-                        started_at=module_started,
-                        ended_at=_now(),
-                        error=f"The {module} module is not implemented in this release.",
-                    )
+                ready = (
+                    [alias for alias in ready if alias not in serial]
+                    if active_tasks
+                    else serial[:1]
                 )
-                continue
-            try:
-                entry = self.registry.get(entry_name)
-            except KeyError:
-                assessment.module_results.append(
-                    ModuleResult(
-                        module=module,
-                        status="unavailable",
-                        started_at=module_started,
-                        ended_at=_now(),
-                        error=f"No implementation is registered for {module}.",
-                    )
-                )
-                continue
-            if not entry.enabled:
-                assessment.module_results.append(
-                    ModuleResult(
-                        module=module,
-                        status="skipped",
-                        started_at=module_started,
-                        ended_at=_now(),
-                        error="Module is disabled in general preferences.",
-                    )
-                )
-                continue
-
-            if module == "dns" and identity.is_ip:
-                assessment.module_results.append(
-                    ModuleResult(
-                        module=module,
-                        status="not_applicable",
-                        started_at=module_started,
-                        ended_at=_now(),
-                        error="Forward DNS record queries require a hostname; reverse DNS is not performed.",
-                    )
-                )
-                continue
-
-            endpoints: list[str] | None = None
-            if module in {"web", "tls"}:
-                endpoints, reason, endpoint_status = self._select_endpoints(
-                    module,
-                    identity.original.strip() if identity.is_url else canonical_target,
-                    identity.is_url,
-                    selected,
+            for alias in ready:
+                tasks[alias] = self._prepare_module_task(
+                    alias,
+                    canonical_target,
+                    identity,
+                    scope,
+                    execution_modules,
                     assessment,
+                    executor,
                 )
-                if not endpoints:
-                    assessment.module_results.append(
-                        ModuleResult(
-                            module=module,
-                            status=endpoint_status,
-                            started_at=module_started,
-                            ended_at=_now(),
-                            error=reason,
-                        )
-                    )
-                    continue
+                pending.remove(alias)
+
+        schedule_ready()
+        remaining_modules = set(execution_modules)
+        while remaining_modules:
+            module = next(
+                (
+                    candidate
+                    for candidate in execution_modules
+                    if candidate in remaining_modules and candidate in tasks
+                ),
+                None,
+            )
+            if module is None:
+                schedule_ready()
+                module = next(
+                    (
+                        candidate
+                        for candidate in execution_modules
+                        if candidate in remaining_modules and candidate in tasks
+                    ),
+                    None,
+                )
+            if module is None:
+                raise RuntimeError("No ready module exists in the execution plan")
+            remaining_modules.remove(module)
+            task = tasks.get(module)
+            if task is None:
+                raise RuntimeError(f"No executable task was planned for module {module}")
+            module_started = task.started_at
+            if task.immediate_result is not None:
+                assessment.module_results.append(task.immediate_result)
+                completed.add(self.registry.canonical_name(module))
+                schedule_ready()
+                continue
+            entry = task.entry
+            if entry is None:
+                raise RuntimeError(f"No executable entry was planned for module {module}")
+            future = task.future
+            if future is None:
+                raise RuntimeError(f"No executable future was planned for module {module}")
             try:
-                if module in independent_futures:
-                    payload = independent_futures[module].result(
-                        timeout=max(1.0, min(self.timeout, 3600.0))
-                    )
-                else:
-                    payload = self._run_module(
-                        module,
-                        entry.module,
-                        canonical_target,
-                        scope,
-                        endpoints,
-                        assessment=assessment,
-                    )
+                effective_timeout = min(
+                    self.timeout,
+                    float(entry.metadata.default_timeout),
+                )
+                payload = future.result(timeout=effective_timeout)
                 normalized = self._normalize_payload(
                     module, payload, assessment_target, assessment.scan_id
                 )
@@ -339,6 +317,8 @@ class AssessmentOrchestrator:
                         summary=summary,
                     )
                 )
+                completed.add(self.registry.canonical_name(module))
+                schedule_ready()
             except NmapUnavailableError as exc:
                 assessment.module_results.extend(
                     [
@@ -365,6 +345,8 @@ class AssessmentOrchestrator:
                         ),
                     ]
                 )
+                completed.add(self.registry.canonical_name(module))
+                schedule_ready()
             except NmapError as exc:
                 assessment.module_results.append(
                     ModuleResult(
@@ -398,6 +380,8 @@ class AssessmentOrchestrator:
                         ),
                     ]
                 )
+                completed.add(self.registry.canonical_name(module))
+                schedule_ready()
             except ModuleUnavailableError as exc:
                 assessment.module_results.append(
                     ModuleResult(
@@ -419,6 +403,8 @@ class AssessmentOrchestrator:
                         error=str(exc) or exc.__class__.__name__,
                     )
                 )
+                completed.add(self.registry.canonical_name(module))
+                schedule_ready()
 
         executor.shutdown(wait=True)
         for module_result in assessment.module_results:
@@ -433,20 +419,27 @@ class AssessmentOrchestrator:
                     for observation in assessment.observations
                 ),
             )
-        return self._finalize_assessment(assessment, selected)
+        return self._finalize_assessment(assessment, requested_aliases, plan)
 
     def _finalize_assessment(
         self,
         assessment: ScanResult,
-        selected: tuple[str, ...],
+        requested_aliases: tuple[str, ...],
+        plan,
     ) -> ScanResult:
         selected_results = [
-            item for item in assessment.module_results if item.module in selected
+            item
+            for item in assessment.module_results
+            if item.module in requested_aliases
         ]
         assessment.status = assessment_status(
             selected_results,
-            selected,
-            denied_dependencies=assessment.metadata["denied_dependencies"],
+            requested_aliases,
+            denied_dependencies=[
+                decision.to_dict()
+                for decision in plan.decisions
+                if decision.status in {"denied", "unavailable", "disabled"}
+            ],
         )
         scan_result = next(
             (item for item in assessment.module_results if item.module == "scan"), None
@@ -512,6 +505,214 @@ class AssessmentOrchestrator:
             if assessment.status == "completed":
                 assessment.status = "partial"
 
+    def _ready_modules(
+        self,
+        pending: set[str],
+        completed: set[str],
+        execution_order: list[str],
+        plan,
+    ) -> list[str]:
+        execution_set = set(execution_order)
+        completed_aliases = {
+            self.registry.alias_for(name) for name in completed
+        }
+        ready = []
+        for alias in execution_order:
+            if alias not in pending:
+                continue
+            metadata = self.registry.get(alias).metadata
+            prerequisites = {
+                self.registry.alias_for(name)
+                for name in (*metadata.dependencies, *metadata.execution_after)
+                if name in self.registry.canonical_names()
+                and self.registry.alias_for(name) in execution_set
+            }
+            if not prerequisites <= completed_aliases:
+                continue
+            if metadata.execution_mode == "analysis" and any(
+                self.registry.get(other).metadata.execution_mode != "analysis"
+                and other not in completed_aliases
+                for other in execution_order
+            ):
+                continue
+            ready.append(alias)
+        return ready
+
+    def _prepare_module_task(
+        self,
+        alias: str,
+        target: str,
+        identity,
+        scope: ScopeManager,
+        execution_modules: tuple[str, ...],
+        assessment: ScanResult,
+        executor: ThreadPoolExecutor,
+    ) -> ModuleTask:
+        started = _now()
+        try:
+            entry = self.registry.get(alias)
+        except KeyError:
+            return ModuleTask(
+                started,
+                immediate_result=ModuleResult(
+                    alias,
+                    "unavailable",
+                    started_at=started,
+                    ended_at=_now(),
+                    error=f"No implementation is registered for module {alias}.",
+                ),
+            )
+        if not entry.enabled:
+            return ModuleTask(
+                started,
+                entry=entry,
+                immediate_result=ModuleResult(
+                    alias,
+                    "skipped",
+                    started_at=started,
+                    ended_at=_now(),
+                    error="Module is disabled in general preferences.",
+                ),
+            )
+        target_kind = (
+            identity.scheme.lower()
+            if identity.is_url
+            else "ipv6"
+            if identity.is_ip and ":" in identity.hostname
+            else "ipv4"
+            if identity.is_ip
+            else "hostname"
+        )
+        if target_kind not in entry.metadata.supported_targets:
+            return ModuleTask(
+                started,
+                entry=entry,
+                immediate_result=ModuleResult(
+                    alias,
+                    "not_applicable",
+                    started_at=started,
+                    ended_at=_now(),
+                    error=f"Target type {target_kind} is not supported by this module.",
+                ),
+            )
+        for dependency in entry.metadata.dependencies:
+            dependency_entry = self.registry.get(dependency)
+            if not any(
+                requirement.provided_output
+                in dependency_entry.metadata.provided_outputs
+                for requirement in entry.metadata.evidence_requirements
+            ):
+                continue
+            evidence = self.dependency_resolver.check_evidence(
+                entry.metadata.name,
+                dependency,
+                assessment,
+                target=target,
+                scope=scope,
+            )
+            if evidence.status != "valid":
+                return ModuleTask(
+                    started,
+                    entry=entry,
+                    immediate_result=ModuleResult(
+                        alias,
+                        "skipped",
+                        started_at=started,
+                        ended_at=_now(),
+                        error=(
+                            f"Required dependency evidence is {evidence.status}; "
+                            f"{alias} was not executed. {evidence.reason}"
+                        ),
+                    ),
+                )
+        endpoints = None
+        if alias in {"web", "tls"}:
+            endpoints, reason, status = self._select_endpoints(
+                alias,
+                identity.original.strip() if identity.is_url else target,
+                identity.is_url,
+                execution_modules,
+                assessment,
+            )
+            if not endpoints:
+                return ModuleTask(
+                    started,
+                    entry=entry,
+                    immediate_result=ModuleResult(
+                        alias,
+                        status,
+                        started_at=started,
+                        ended_at=_now(),
+                        error=reason,
+                    ),
+                )
+        timeout = min(self.timeout, float(entry.metadata.default_timeout))
+        future = executor.submit(
+            self._run_module,
+            alias,
+            entry.module,
+            target,
+            scope,
+            endpoints,
+            assessment=assessment,
+            timeout=timeout,
+        )
+        return ModuleTask(
+            started_at=started,
+            entry=entry,
+            endpoints=endpoints,
+            future=future,
+        )
+
+    def _record_dependency_states(self, assessment: ScanResult, plan) -> None:
+        planned = {
+            self.registry.canonical_name(alias)
+            for alias in plan.execution_order
+        }
+        recorded: set[tuple[str, str]] = set()
+        state_map = {
+            "denied": ("denied", "Dependency explicitly denied."),
+            "disabled": ("skipped", "Dependency is disabled."),
+            "unavailable": ("unavailable", "Dependency is not registered."),
+        }
+        for decision in plan.decisions:
+            status = decision.status
+            if status not in state_map:
+                continue
+            canonical = decision.request.required_module
+            if canonical in planned:
+                continue
+            identity = (canonical, status)
+            if identity in recorded:
+                continue
+            recorded.add(identity)
+            try:
+                module_name = self.registry.alias_for(canonical)
+            except KeyError:
+                module_name = canonical
+            module_status, prefix = state_map[status]
+            assessment.module_results.append(
+                ModuleResult(
+                    module_name,
+                    module_status,
+                    started_at=_now(),
+                    ended_at=_now(),
+                    error=f"{prefix} {decision.reason}",
+                )
+            )
+        for alias, status, reason in plan.blocked_results:
+            if any(item.module == alias for item in assessment.module_results):
+                continue
+            assessment.module_results.append(
+                ModuleResult(
+                    alias,
+                    status,
+                    started_at=_now(),
+                    ended_at=_now(),
+                    error=f"Not executed: {reason}",
+                )
+            )
+
     def _select_endpoints(
         self, name, target, is_url, selected, assessment
     ) -> tuple[list[str], str, str]:
@@ -552,7 +753,9 @@ class AssessmentOrchestrator:
         endpoints=None,
         *,
         assessment=None,
+        timeout: float | None = None,
     ):
+        timeout = timeout or self.timeout
         if name == "scan":
             resolved = scope.resolve_target(target)
             scope.validate_resolved(resolved)
@@ -560,7 +763,7 @@ class AssessmentOrchestrator:
                 [resolved],
                 scope,
                 confirmed=True,
-                timeout=max(1.0, min(self.timeout, 3600.0)),
+                timeout=max(1.0, min(timeout, 3600.0)),
             )
         if name == "dns":
             if _is_ip(target):
@@ -569,7 +772,7 @@ class AssessmentOrchestrator:
                 target,
                 scope,
                 confirmed=True,
-                timeout=max(1.0, min(self.timeout, 60.0)),
+                timeout=max(1.0, min(timeout, 60.0)),
             )
         if name in {"web", "tls"}:
             outcomes = []
@@ -581,7 +784,7 @@ class AssessmentOrchestrator:
                         endpoint,
                         scope,
                         confirmed=True,
-                        timeout=max(1.0, min(self.timeout, 60.0 if name == "web" else 30.0)),
+                        timeout=max(1.0, min(timeout, 60.0 if name == "web" else 30.0)),
                     )
                     outcomes.append(EndpointOutcome(endpoint, payload=result))
                 except Exception as exc:  # noqa: BLE001
@@ -604,7 +807,7 @@ class AssessmentOrchestrator:
                 target,
                 scope,
                 confirmed=True,
-                timeout=max(1.0, min(self.timeout, 60.0)),
+                timeout=max(1.0, min(timeout, 60.0)),
             )
         if name == "vuln":
             technologies = [
@@ -615,11 +818,13 @@ class AssessmentOrchestrator:
             return module.run(
                 target,
                 technologies=technologies,
-                timeout=max(1.0, min(self.timeout, 60.0)),
+                timeout=max(1.0, min(timeout, 60.0)),
             )
         if name == "map":
             return module.run(assessment or ScanResult(targets=[target]))
-        raise ValueError(f"Unknown module: {name}")
+        if self.registry.get(name).metadata.execution_mode == "analysis":
+            return module.run(assessment or ScanResult(targets=[target]))
+        return module.run(target, scope, timeout=timeout)
 
     def _normalize_payload(self, name, payload, target, assessment_id):
         return PayloadNormalizer(self._normalize_payload_legacy).normalize(

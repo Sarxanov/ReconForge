@@ -22,11 +22,12 @@ from rich.text import Text
 
 from . import __version__
 from .config import Config
+from .core.dependencies import ApprovalResponse
 from .core.engine import CoreEngine
 from .core.exceptions import ConfigurationError, ScopeError
 from .core.models import Asset, Evidence, Finding, Host, Port, ScanResult, Severity
 from .core.observation_details import format_observation_details
-from .core.orchestrator import MODULES, AssessmentOrchestrator
+from .core.orchestrator import AssessmentOrchestrator
 from .core.outcomes import (
     format_duration_ms,
     module_error_text,
@@ -136,7 +137,6 @@ class _UnifiedArgumentParser(argparse.ArgumentParser):
     _GLOBAL_FLAGS: ClassVar[frozenset[str]] = frozenset(
         {"-v", "--verbose", "-q", "--quiet", "--no-color"}
     )
-
     def parse_args(self, args=None, namespace=None):
         argv = list(sys.argv[1:] if args is None else args)
         if not argv:
@@ -172,17 +172,15 @@ class _UnifiedArgumentParser(argparse.ArgumentParser):
 
 
 def _add_assessment_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("-A", action="store_true", help="Run all registered and requested modules.")
-    for module, description in (
-        ("scan", "Run conservative Nmap service inventory."),
-        ("web", "Inspect one HTTP(S) endpoint."),
-        ("dns", "Query A/AAAA/CNAME/MX/NS/TXT/SOA records for the target."),
-        ("tls", "Inspect one verified HTTPS certificate."),
-        ("osint", "Run passive public-information providers."),
-        ("vuln", "Match collected service metadata to vulnerability intelligence."),
-        ("map", "Generate a visualization from collected asset data."),
-    ):
-        parser.add_argument(f"-{module}", action="store_true", help=description)
+    registry = built_in_registry()
+    parser.add_argument("-A", action="store_true", help="Run all registered and applicable modules.")
+    for alias in registry.aliases():
+        module = registry.get(alias)
+        parser.add_argument(
+            f"-{alias}",
+            action="store_true",
+            help=module.metadata.description,
+        )
     parser.add_argument(
         "target",
         nargs="?",
@@ -670,7 +668,9 @@ def _run_assessment(args: argparse.Namespace) -> int:
         output_directory, database_path = _assessment_paths(args)
         dependency_approver = None
         if getattr(args, "approve_dependencies", False):
-            dependency_approver = lambda _request: True
+            dependency_approver = lambda _request: ApprovalResponse(
+                True, "explicit_approval"
+            )
         elif (
             not getattr(args, "non_interactive", False)
             and sys.stdin.isatty()
@@ -681,7 +681,13 @@ def _run_assessment(args: argparse.Namespace) -> int:
                     f"{request.reason}",
                     file=sys.stderr,
                 )
-                return input("Allow additional module execution? [y/N]: ").strip().lower() in {"y", "yes"}
+                approved = (
+                    input("Allow additional module execution? [y/N]: ")
+                    .strip()
+                    .lower()
+                    in {"y", "yes"}
+                )
+                return ApprovalResponse(approved, "interactive")
         orchestrator = AssessmentOrchestrator(
             Database(database_path),
             output_directory,
@@ -895,9 +901,10 @@ def _display_assessment(scan: ScanResult, target: str, *, no_color: bool) -> Non
 
 
 def _select_modules(args: argparse.Namespace) -> list[str]:
+    modules = built_in_registry().aliases()
     if args.A:
-        return list(MODULES)
-    return [module for module in MODULES if getattr(args, module)]
+        return list(modules)
+    return [module for module in modules if getattr(args, module)]
 
 
 def _safe_display_target(target: str) -> str:

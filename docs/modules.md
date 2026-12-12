@@ -63,10 +63,24 @@ vulnerability. It requires explicit technology and normalized version evidence.
 Provider failures are reported as partial/provider failures, not invented
 findings.
 
-Selecting `-vuln` without `-web` requires an explicit ASK dependency approval
-for the WEB module. `--approve-dependencies` approves it; `--non-interactive`
-or a non-TTY session denies it safely. The original selection remains unchanged
-and the report distinguishes selected from approved modules.
+Selecting `-vuln` without `-web` requests WEB only when complete, valid
+technology-and-version evidence for the current in-scope assessment is absent.
+Evidence must reference a registered asset and supporting evidence record;
+missing technology names, missing or malformed versions, or evidence for a
+different/out-of-scope asset do not satisfy the requirement. `--approve-dependencies`
+explicitly approves WEB; `--non-interactive` or a non-TTY session defaults to
+denial. A denied, disabled, or unavailable WEB dependency is not executed, and
+VULN is also not executed without its required input. The decision and reason
+are recorded as a coverage limitation, not an operational failure. Decision
+sources distinguish interactive prompts, `--approve-dependencies`, legacy
+boolean callback decisions, and non-interactive default denial.
+
+Dependency declarations use canonical registry identifiers, support multiple
+and transitive dependencies, and are planned once in deterministic
+dependency-first order. CLI aliases such as `web` and `vuln` remain separate
+from those identifiers. Each decision records its source (`interactive`,
+`explicit_approval`, `non_interactive_default`, or `existing_evidence`),
+assessment context, reason, and evidence references where applicable.
 
 ## `map`
 
