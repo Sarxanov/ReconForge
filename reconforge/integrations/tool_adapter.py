@@ -86,7 +86,7 @@ class ToolAdapter:
         self.settings = settings or Config.load_tool_settings(self.name, config_path)
         self.audit_evidence: list[Evidence] = []
         self._built_commands: dict[
-            tuple[str, ...], tuple[str, str, bool, bool]
+            tuple[str, ...], tuple[str, str, bool, bool, str | None]
         ] = {}
 
     def is_installed(self) -> bool:
@@ -167,12 +167,31 @@ class ToolAdapter:
         ):
             reject("target contains whitespace or a shell metacharacter")
         try:
-            if "://" in target:
+            if self.dry_run and "://" in target:
+                self.scope.validate_url(target)
+                validated_target = target
+                addresses = []
+            elif self.dry_run:
+                validated_target = self.scope.validate_target(target, resolve=False)
+                addresses = []
+            elif self.active and "://" in target:
                 self.scope.validate_url(target)
                 resolved = self.scope.resolve_url(target)
-            else:
+                self.scope.validate_resolved(resolved)
+                validated_target = target
+                addresses = list(resolved.addresses)
+            elif self.active:
                 resolved = self.scope.resolve_target(target)
-            self.scope.validate_resolved(resolved)
+                self.scope.validate_resolved(resolved)
+                validated_target = resolved.requested
+                addresses = list(resolved.addresses)
+            elif "://" in target:
+                self.scope.validate_url(target)
+                validated_target = target
+                addresses = []
+            else:
+                validated_target = self.scope.validate_target(target, resolve=False)
+                addresses = []
         except ScopeError as exc:
             self._record_audit(
                 target=target,
@@ -198,16 +217,35 @@ class ToolAdapter:
         decision = json.dumps(
             {
                 "decision": "authorized",
-                "requested": resolved.requested,
-                "addresses": list(resolved.addresses),
+                "requested": validated_target,
+                "addresses": addresses,
             },
             sort_keys=True,
         )
-        return target, decision
+        return validated_target, decision
 
-    def build_command(self, target: str, options: Sequence[str] = ()) -> list[str]:
+    def build_command(
+        self,
+        target: str | Sequence[str],
+        options: Sequence[str] = (),
+        *,
+        stdin_targets: bool = False,
+    ) -> list[str]:
         """Build a command after validating its target and confirmation state."""
-        validated_target, decision = self.validate_target(target)
+        if isinstance(target, str):
+            targets = (target,)
+        elif stdin_targets:
+            targets = tuple(target)
+        else:
+            raise ToolAdapterError("multiple targets require stdin_targets=True")
+        if not targets or len(targets) > 256:
+            raise ToolAdapterError("target list must contain between 1 and 256 items")
+        validated_targets: list[str] = []
+        decisions: list[dict[str, str]] = []
+        for item in targets:
+            validated, decision = self.validate_target(item)
+            validated_targets.append(validated)
+            decisions.append({"target": validated, "decision": decision})
         if isinstance(options, (str, bytes)):
             raise ToolAdapterError("options must be a sequence of NUL-free strings")
         option_items = tuple(options)
@@ -216,12 +254,20 @@ class ToolAdapter:
         ):
             raise ToolAdapterError("options must be a sequence of NUL-free strings")
         executable = self.executable or self.executable_name
-        command = [executable, *option_items, validated_target]
+        command = [executable, *option_items]
+        if not stdin_targets:
+            command.append(validated_targets[0])
+        target_context = ", ".join(validated_targets)
+        decision_context = json.dumps(decisions, sort_keys=True)
+        expected_input = (
+            "\n".join(validated_targets) + "\n" if stdin_targets else None
+        )
         self._built_commands[tuple(command)] = (
-            validated_target,
-            decision,
+            target_context,
+            decision_context,
             self.dry_run,
             self.authorized,
+            expected_input,
         )
         return command
 
@@ -230,14 +276,22 @@ class ToolAdapter:
         return output
 
     def run(
-        self, command: Sequence[str], timeout: float | None = None
+        self,
+        command: Sequence[str],
+        timeout: float | None = None,
+        *,
+        input_text: str | None = None,
     ) -> ToolExecution:
         """Run only a command produced by this adapter, without invoking a shell."""
         command_tuple = tuple(command)
         context = self._built_commands.pop(command_tuple, None)
         if context is None:
             raise ToolAdapterError("command was not built by this adapter")
-        target, decision, dry_run, authorized = context
+        target, decision, dry_run, authorized, expected_input = context
+        if input_text != expected_input:
+            raise ToolAdapterError(
+                "stdin targets must exactly match the targets checked by build_command"
+            )
         if self.active and not authorized:
             raise ToolAdapterError(
                 "--authorized confirmation is required for active tools"
@@ -292,6 +346,7 @@ class ToolAdapter:
                 text=True,
                 timeout=effective_timeout,
                 shell=False,
+                input=input_text,
             )
         except subprocess.TimeoutExpired as exc:
             stdout = _as_text(exc.stdout)

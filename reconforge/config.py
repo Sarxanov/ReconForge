@@ -138,11 +138,19 @@ class Config:
                     f"Unable to load tool settings from {config_path}: {exc}"
                 ) from exc
         section = f"tool.{name.lower()}"
+        defaults = {
+            "crtsh": ToolSettings(timeout=10.0),
+            "subfinder": ToolSettings(timeout=60.0),
+            "theharvester": ToolSettings(timeout=120.0, threads=2),
+            "dnsx": ToolSettings(timeout=30.0),
+        }.get(name.lower(), ToolSettings())
         try:
             settings = ToolSettings(
-                timeout=parser.getfloat(section, "timeout", fallback=60.0),
-                threads=parser.getint(section, "threads", fallback=5),
-                rate_limit=parser.getint(section, "rate_limit", fallback=10),
+                timeout=parser.getfloat(section, "timeout", fallback=defaults.timeout),
+                threads=parser.getint(section, "threads", fallback=defaults.threads),
+                rate_limit=parser.getint(
+                    section, "rate_limit", fallback=defaults.rate_limit
+                ),
             )
         except (configparser.Error, ValueError) as exc:
             raise ConfigurationError(
@@ -176,11 +184,18 @@ class Config:
             "enabled = true\n\n"
             "[network.scan]\n"
             "timeout = 600\n\n"
-            "# Optional per-tool settings; defaults: timeout=60, threads=5, rate_limit=10\n"
-            "# [tool.subfinder]\n"
-            "# timeout = 60\n"
-            "# threads = 5\n"
-            "# rate_limit = 10\n"
+            "[tool.crtsh]\n"
+            "timeout = 10\n\n"
+            "[tool.subfinder]\n"
+            "timeout = 60\n"
+            "rate_limit = 10\n\n"
+            "[tool.theharvester]\n"
+            "timeout = 120\n"
+            "threads = 2\n\n"
+            "[tool.dnsx]\n"
+            "timeout = 30\n"
+            "threads = 5\n"
+            "rate_limit = 10\n"
         )
 
     def initialize_file(self) -> Path:

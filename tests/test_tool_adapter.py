@@ -179,6 +179,18 @@ def test_dry_run_prints_exact_argv_and_does_not_execute(scope, capsys):
     run.assert_not_called()
 
 
+def test_active_dry_run_checks_scope_without_resolving_hostname(capsys):
+    scope = ScopeManager(["scanme.nmap.org"])
+    tool = adapter(scope, active=True, authorized=True, dry_run=True)
+    with patch.object(
+        scope, "resolve_target", side_effect=AssertionError("unexpected DNS lookup")
+    ):
+        command = tool.build_command("scanme.nmap.org", ["-sV"])
+
+    tool.run(command)
+    assert json.loads(capsys.readouterr().out) == command
+
+
 def test_configured_tool_settings_are_loaded_and_bounded(tmp_path):
     config_path = tmp_path / "config.ini"
     config_path.write_text(

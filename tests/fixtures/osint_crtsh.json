@@ -1,0 +1,5 @@
+[
+  {"name_value":"mail.example.test\n*.example.test","issuer_name":"Fixture CA"},
+  {"common_name":"www.example.test","issuer_name":"Fixture CA"},
+  {"name_value":"outside.example.invalid","issuer_name":"Fixture CA"}
+]

@@ -73,14 +73,32 @@ timeout. By default, the Nmap module uses the `[network.scan]` `timeout` value
 from the INI config (600 seconds unless configured otherwise); other modules
 retain their own registry defaults.
 
-Optional `ToolAdapter` integrations read `[tool.<name>]` settings. They default
-to a 60-second timeout, 5 threads, and a rate limit of 10; configured values
-are bounded before use. Active adapters require `--authorized`, and
+Optional `ToolAdapter` integrations read `[tool.<name>]` settings. Generic
+defaults are a 60-second timeout, 5 threads, and a rate limit of 10; OSINT
+providers use shorter per-tool defaults shown in `docs/modules.md`. Configured
+values are bounded before use. Active adapters require `--authorized`, and
 `--dry-run` prints their exact argument list without executing it. Each adapter
 requires an explicit `ScopeManager` and records its command, tool version,
 timestamp, scope decision, result, and output digest as audit evidence.
 `doctor` and `modules` show the availability and install hint for registered
 external tools.
+
+`-osint` requires a hostname in scope and combines crt.sh with the optional
+subfinder, theHarvester, and dnsx binaries. Install them with:
+
+```bash
+go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest
+go install github.com/projectdiscovery/dnsx/cmd/dnsx@latest
+pipx install theHarvester
+```
+
+crt.sh uses its public HTTPS JSON API and needs no local binary. Discovered
+names are checked against explicit scope before DNS resolution; out-of-scope
+names and DNS addresses are reported but never promoted to assets or resolved.
+For example, use `reconforge -osint your-authorized-domain.example` only for a
+domain you are authorized to assess. Tool timeouts, dnsx/subfinder rates, and
+theHarvester worker count are configurable in the corresponding `[tool.*]`
+sections; see `docs/modules.md`.
 
 Reports are automatically generated in Markdown and JSON under `reports/`.
 HTML is available only through explicit `report --format html` or

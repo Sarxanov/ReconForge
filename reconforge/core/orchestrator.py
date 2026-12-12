@@ -807,7 +807,7 @@ class AssessmentOrchestrator:
                 target,
                 scope,
                 confirmed=True,
-                timeout=max(1.0, min(timeout, 60.0)),
+                timeout=max(1.0, min(timeout, 3600.0)),
             )
         if name == "vuln":
             technologies = [
@@ -1096,6 +1096,8 @@ class AssessmentOrchestrator:
             result.metadata["osint"] = {
                 "target": payload.target,
                 "status": payload.status,
+                "out_of_scope_names": payload.out_of_scope_names,
+                "out_of_scope_addresses": payload.out_of_scope_addresses,
                 "providers": [
                     {
                         "provider": provider.provider,
@@ -1107,24 +1109,40 @@ class AssessmentOrchestrator:
                 ],
             }
             asset_id = f"target:{payload.target}"
-            result.assets.append(
-                Asset(
-                    id=asset_id,
-                    address=payload.target,
-                    hostname=payload.target,
-                    asset_type="domain" if "." in payload.target and ":" not in payload.target else "ip",
+            result.assets.extend(payload.assets)
+            if not any(item.id == asset_id for item in result.assets):
+                result.assets.append(
+                    Asset(
+                        id=asset_id,
+                        address=payload.target,
+                        hostname=payload.target,
+                        asset_type="domain" if "." in payload.target and ":" not in payload.target else "ip",
+                    )
                 )
-            )
+            scoped_asset_ids = {
+                item.hostname: item.id
+                for item in result.assets
+                if item.hostname
+            }
             for provider in payload.providers:
+                result.evidence.extend(provider.evidence)
                 for observation in provider.observations:
+                    value = dict(observation.get("value", {}))
+                    observed_name = value.get("name") or value.get("hostname")
+                    observation_asset_id = (
+                        scoped_asset_ids.get(observed_name, asset_id)
+                        if value.get("scope_decision") != "out_of_scope"
+                        else asset_id
+                    )
                     self._add_observation(
                         result,
                         assessment_id,
-                        name,
-                        asset_id,
+                        str(observation.get("source") or provider.provider),
+                        observation_asset_id,
                         str(observation.get("kind", "osint.observation")),
-                        dict(observation.get("value", {})),
+                        value,
                     )
+            result.status = payload.status
             return result
         if name == "vuln" and isinstance(payload, VULNInspectionResult):
             result = ScanResult(scan_type="vuln", targets=[target])

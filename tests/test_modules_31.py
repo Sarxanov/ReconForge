@@ -17,20 +17,24 @@ def test_osint_module_collects_crt_sh_names_without_active_probing():
         {"common_name": "www.example.test", "issuer_name": "Test CA"},
     ]).encode()
     response.__enter__.return_value = response
-    with patch("reconforge.modules.osint.provider.urlopen", return_value=response):
+    with (
+        patch("reconforge.modules.osint.provider.urlopen", return_value=response),
+        patch("reconforge.integrations.tool_adapter.shutil.which", return_value=None),
+    ):
         result = OSINTModule().run(
             "example.test",
             ScopeManager(["example.test"]),
             confirmed=True,
             timeout=1,
         )
-    assert result.status == "completed"
+    assert result.status == "partial"
     assert result.providers[0].provider == "crt_sh"
     assert {
         item["value"]["name"]
         for item in result.providers[0].observations
         if item["kind"] == "osint.certificate_name"
     } == {"api.example.test", "example.test", "www.example.test"}
+    assert result.out_of_scope_names == ["api.example.test", "www.example.test"]
 
 
 def test_crt_sh_provider_reports_failed_response():
@@ -38,18 +42,21 @@ def test_crt_sh_provider_reports_failed_response():
         "reconforge.modules.osint.provider.urlopen",
         side_effect=OSError("offline"),
     ):
-        result = CrtShProvider().run("example.test")
+        result = CrtShProvider().run(
+            "example.test", ScopeManager(["example.test"])
+        )
     assert result.status == "failed"
     assert result.errors == ["offline"]
 
 
 def test_osint_module_reports_provider_failure_as_no_data():
-    result = OSINTModule(providers=[object()]).run(
-        "example.test",
-        ScopeManager(["example.test"]),
-        confirmed=True,
-        timeout=1,
-    )
+    with patch("reconforge.integrations.tool_adapter.shutil.which", return_value=None):
+        result = OSINTModule(providers=[object()]).run(
+            "example.test",
+            ScopeManager(["example.test"]),
+            confirmed=True,
+            timeout=1,
+        )
     assert result.status == "no_data"
 
 

@@ -1,0 +1,4 @@
+{
+  "emails": ["security@example.test", "security@example.test"],
+  "hosts": ["api.example.test:192.0.2.10", "www.example.test:192.0.2.11"]
+}

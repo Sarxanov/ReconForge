@@ -153,6 +153,47 @@ def generate_report(
             )
     else:
         lines.append("No assets were recorded by the executed modules.")
+    osint = scan.metadata.get("osint")
+    if isinstance(osint, dict):
+        lines.extend(["", "## Passive OSINT Collection", ""])
+        lines.append(f"Collection status: **{_cell(osint.get('status', 'unknown'))}**.")
+        provider_rows = osint.get("providers", [])
+        if provider_rows:
+            lines.extend(
+                [
+                    "",
+                    "| Provider | Status | Observations | Errors |",
+                    "| --- | --- | ---: | --- |",
+                ]
+            )
+            for provider in provider_rows:
+                if not isinstance(provider, dict):
+                    continue
+                lines.append(
+                    "| "
+                    + " | ".join(
+                        _cell(value)
+                        for value in (
+                            provider.get("provider", "unknown"),
+                            provider.get("status", "unknown"),
+                            provider.get("observation_count", 0),
+                            "; ".join(provider.get("errors", [])) or "—",
+                        )
+                    )
+                    + " |"
+                )
+        out_of_scope_names = osint.get("out_of_scope_names", [])
+        lines.extend(["", "Out-of-scope names not processed further:"])
+        if out_of_scope_names:
+            lines.extend(f"- `{_cell(name)}`" for name in out_of_scope_names)
+        else:
+            lines.append("None.")
+        out_of_scope_addresses = osint.get("out_of_scope_addresses", [])
+        lines.extend(["", "Out-of-scope addresses excluded from assets:"])
+        if out_of_scope_addresses:
+            lines.extend(f"- `{_cell(address)}`" for address in out_of_scope_addresses)
+        else:
+            lines.append("None.")
     comparison = scan.metadata.get("network_comparison")
     if isinstance(comparison, dict):
         lines.extend(["", "### Historical comparison", ""])

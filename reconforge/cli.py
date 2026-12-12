@@ -44,6 +44,7 @@ from .integrations.tool_adapter import (
     format_tool_status_table,
 )
 from .modules.analysis.comparison import compare_scans
+from .modules.osint.module import OSINTModule
 from .modules.security.checks import attach_http_evidence
 from .modules.web.dns import resolve_authorized_target
 from .modules.web.tls import inspect_tls
@@ -728,7 +729,14 @@ def _run_assessment(args: argparse.Namespace) -> int:
             except (ToolAdapterError, ScopeError, ValueError) as exc:
                 return _handle_exception(exc, args.verbose)
         for module in selected:
-            if module != "scan":
+            if module == "osint":
+                OSINTModule(config_path=args.config, dry_run=True).run(
+                    target,
+                    scope,
+                    confirmed=True,
+                    timeout=args.timeout,
+                )
+            elif module != "scan":
                 print(f"{module}: in-process module; no subprocess argv is configured.")
         return 0
     try:
@@ -759,7 +767,8 @@ def _run_assessment(args: argparse.Namespace) -> int:
             Database(database_path),
             output_directory,
             registry=built_in_registry(
-                network_scan_timeout=Config.load_network_scan_timeout(args.config)
+                network_scan_timeout=Config.load_network_scan_timeout(args.config),
+                tool_config_path=args.config,
             ),
             timeout=args.timeout if args.timeout is not None else 3600.0,
             dependency_approver=dependency_approver,

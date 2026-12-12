@@ -1,0 +1,3 @@
+{"host":"api.example.test","source":"fixture-source"}
+{"host":"*.API.example.test","source":"fixture-source"}
+{"host":"www.example.test","source":"fixture-source"}
