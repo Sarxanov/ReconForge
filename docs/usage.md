@@ -73,6 +73,15 @@ timeout. By default, the Nmap module uses the `[network.scan]` `timeout` value
 from the INI config (600 seconds unless configured otherwise); other modules
 retain their own registry defaults.
 
+Optional `ToolAdapter` integrations read `[tool.<name>]` settings. They default
+to a 60-second timeout, 5 threads, and a rate limit of 10; configured values
+are bounded before use. Active adapters require `--authorized`, and
+`--dry-run` prints their exact argument list without executing it. Each adapter
+requires an explicit `ScopeManager` and records its command, tool version,
+timestamp, scope decision, result, and output digest as audit evidence.
+`doctor` and `modules` show the availability and install hint for registered
+external tools.
+
 Reports are automatically generated in Markdown and JSON under `reports/`.
 HTML is available only through explicit `report --format html` or
 `analyze --format html` export. History defaults to

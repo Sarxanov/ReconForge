@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import configparser
+import math
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 from .core.exceptions import ConfigurationError
@@ -11,6 +13,13 @@ from .core.scope import ScopeManager
 
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "reconforge" / "config.ini"
 DEFAULT_TARGETS = ("127.0.0.1",)
+
+
+@dataclass(frozen=True)
+class ToolSettings:
+    timeout: float = 60.0
+    threads: int = 5
+    rate_limit: int = 10
 
 
 class Config:
@@ -112,6 +121,46 @@ class Config:
         return timeout
 
     @staticmethod
+    def load_tool_settings(
+        name: str, path: str | Path | None = None
+    ) -> ToolSettings:
+        """Load bounded defaults for one optional external tool."""
+        if not name or not all(char.isalnum() or char in "-_" for char in name):
+            raise ConfigurationError("Tool name contains unsupported characters")
+        config_path = Path(path).expanduser() if path else DEFAULT_CONFIG_PATH
+        parser = configparser.ConfigParser()
+        if config_path.exists():
+            try:
+                with config_path.open(encoding="utf-8") as file:
+                    parser.read_file(file)
+            except (OSError, configparser.Error) as exc:
+                raise ConfigurationError(
+                    f"Unable to load tool settings from {config_path}: {exc}"
+                ) from exc
+        section = f"tool.{name.lower()}"
+        try:
+            settings = ToolSettings(
+                timeout=parser.getfloat(section, "timeout", fallback=60.0),
+                threads=parser.getint(section, "threads", fallback=5),
+                rate_limit=parser.getint(section, "rate_limit", fallback=10),
+            )
+        except (configparser.Error, ValueError) as exc:
+            raise ConfigurationError(
+                f"Invalid settings in [{section}]: {exc}"
+            ) from exc
+        if not math.isfinite(settings.timeout) or not 0 < settings.timeout <= 3600:
+            raise ConfigurationError(
+                f"[{section}] timeout must be greater than zero and at most 3600 seconds"
+            )
+        if not 1 <= settings.threads <= 100:
+            raise ConfigurationError(f"[{section}] threads must be between 1 and 100")
+        if not 1 <= settings.rate_limit <= 1000:
+            raise ConfigurationError(
+                f"[{section}] rate_limit must be between 1 and 1000"
+            )
+        return settings
+
+    @staticmethod
     def template() -> str:
         return (
             "[general]\n"
@@ -126,7 +175,12 @@ class Config:
             "[web]\n"
             "enabled = true\n\n"
             "[network.scan]\n"
-            "timeout = 600\n"
+            "timeout = 600\n\n"
+            "# Optional per-tool settings; defaults: timeout=60, threads=5, rate_limit=10\n"
+            "# [tool.subfinder]\n"
+            "# timeout = 60\n"
+            "# threads = 5\n"
+            "# rate_limit = 10\n"
         )
 
     def initialize_file(self) -> Path:
