@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from ipaddress import ip_address
 import socket
+from ipaddress import ip_address
 
 
 def connect_numeric(address: str, port: int, timeout: float) -> socket.socket:

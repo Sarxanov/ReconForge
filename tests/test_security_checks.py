@@ -1,14 +1,13 @@
-from reconforge.core.models import Severity
-from reconforge.core.models import Host, Port, ScanResult
+from reconforge.core.models import Host, Port, ScanResult, Severity
 from reconforge.http_inspector import HttpInspectionResult
-from reconforge.reporter import generate_report
-from reconforge.storage.database import Database
 from reconforge.modules.security.checks import (
     analyze_security_headers,
     analyze_service_exposure,
     attach_http_evidence,
     security_header_state,
 )
+from reconforge.reporter import generate_report
+from reconforge.storage.database import Database
 
 
 def test_absent_headers_are_observations_not_security_findings():

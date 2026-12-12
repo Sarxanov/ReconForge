@@ -8,6 +8,10 @@ ReconForge is intended for systems that the operator owns or is explicitly autho
 - Scope validation rejects malformed targets and ambiguous numeric IP spellings.
 - HTTP URLs cannot include user credentials. URL query values are omitted from persisted assessment targets, redirects, and reports.
 - Hostnames are resolved once immediately before connection; all answers are pinned for the current operation. No DNS or OSINT result automatically expands active scan scope.
+- `-dns` record queries use dnspython's configured nameservers and do not consult
+  `/etc/hosts`. The system-resolver path used by active web/TLS/network
+  operations may consult `/etc/hosts`; a host entry can therefore produce a
+  local pinned address even though `-dns` queries that name remotely.
 - HTTP/TLS sockets connect only to those validated numeric addresses. The original hostname is retained for the HTTP Host header, TLS SNI, and certificate hostname verification, preventing a second lookup from changing the destination.
 - Every primary, robots.txt, and sitemap.xml redirect is checked against the same per-run target scope. Metadata requests are limited to those two same-origin paths; page links are never crawled.
 - Every active CLI operation validates its explicit target scope before network activity.

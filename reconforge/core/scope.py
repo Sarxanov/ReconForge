@@ -2,18 +2,32 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import hashlib
 import hmac
-from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 import secrets
-from urllib.parse import urlsplit
 import socket
+import warnings
+from dataclasses import dataclass, field
+from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
+from urllib.parse import urlsplit
 
 from .exceptions import ScopeError
 
-
 IPAddress = IPv4Address | IPv6Address
+
+
+def _warn_for_special_address(address: IPAddress) -> None:
+    if address in {
+        ip_address("0.0.0.0"),
+        ip_address("255.255.255.255"),
+        ip_address("169.254.169.254"),
+    }:
+        warnings.warn(
+            f"Special-purpose address {address} is explicitly authorized; "
+            "confirm that this target is intended.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
 
 
 def _normalize_hostname(value: str) -> str:
@@ -186,6 +200,7 @@ class ScopeManager:
         except ValueError:
             ip = None
         if ip is not None:
+            _warn_for_special_address(ip)
             self._reject_ambiguous_ip(ip, candidate)
             if not self._ip_is_authorized(ip):
                 raise ScopeError(f"Target is outside configured scope: {target}")
@@ -225,6 +240,7 @@ class ScopeManager:
         except ValueError:
             address = None
         if address is not None:
+            _warn_for_special_address(address)
             self._reject_ambiguous_ip(address, candidate)
             if not self._ip_is_authorized(address) and not self._url_authorizes_host(
                 str(address), scheme, port
@@ -245,7 +261,9 @@ class ScopeManager:
             network = None
         if network is not None:
             if not any(
-                network.version == allowed.version and network.subnet_of(allowed)
+                network.version == allowed.version
+                and network.network_address in allowed
+                and network.broadcast_address in allowed
                 for allowed in self._networks
             ):
                 if network.num_addresses != 1 or not self._ip_is_authorized(network.network_address):
@@ -440,7 +458,7 @@ class ScopeManager:
             )
         except OSError as exc:
             raise ScopeError(f"Unable to resolve scoped hostname {hostname}: {exc}") from exc
-        return {record[4][0] for record in records}
+        return {str(record[4][0]) for record in records}
 
     def _ip_is_authorized(self, address: IPAddress) -> bool:
         return address in self._addresses or any(

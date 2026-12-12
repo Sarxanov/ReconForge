@@ -5,13 +5,12 @@ import pytest
 from reconforge.core.scope import ScopeManager
 from reconforge.http_inspector import (
     HttpInspectionError,
+    _cookie_metadata,
+    _request_once,
     _SameHostRedirectHandler,
     _ScopedRedirectHandler,
-    _cookie_metadata,
     inspect_http_url,
-    _request_once,
 )
-
 
 SCOPE = ScopeManager(["example.test"])
 
@@ -315,12 +314,11 @@ def test_redirect_to_out_of_scope_target_is_blocked():
         patch(
             "reconforge.http_inspector._request_once",
             return_value=(302, "Found", {"Location": "https://other.example/"}, b""),
-        ),
+        ),pytest.raises(HttpInspectionError, match="Redirect blocked")
     ):
-        with pytest.raises(HttpInspectionError, match="Redirect blocked"):
-            inspect_http_url(
-                "https://example.test/", scope=SCOPE, confirmed=True
-            )
+        inspect_http_url(
+            "https://example.test/", scope=SCOPE, confirmed=True
+        )
 
 
 def test_http_request_preserves_host_header_and_url_path():

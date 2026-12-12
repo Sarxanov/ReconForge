@@ -1,6 +1,5 @@
-from unittest.mock import MagicMock, patch
-
 import ssl
+from unittest.mock import MagicMock, patch
 
 import pytest
 

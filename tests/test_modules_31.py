@@ -6,16 +6,17 @@ from reconforge.modules.osint.module import OSINTModule
 from reconforge.modules.vuln.module import VULNModule
 
 
-def test_osint_module_returns_provenance_without_active_expansion():
+def test_osint_module_reports_experimental_stub_as_no_data():
     result = OSINTModule().run(
         "example.test",
         ScopeManager(["example.test"]),
         confirmed=True,
         timeout=1,
     )
-    assert result.status == "completed"
+    assert result.status == "no_data"
     assert result.providers
-    assert result.providers[0].observations[0]["value"]["scope_classification"] == "in_scope"
+    assert result.providers[0].status == "stub"
+    assert result.providers[0].observations == []
 
 
 def test_vuln_module_requires_version_and_reports_provider_state():

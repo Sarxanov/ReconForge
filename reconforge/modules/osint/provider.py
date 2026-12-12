@@ -14,22 +14,13 @@ class OSINTProviderResult:
 
 
 class PublicDNSProvider:
-    """Public DNS provider status adapter backed by existing DNS evidence."""
+    """Experimental provider stub retained for future passive collection."""
 
     name = "public_dns"
 
     def run(self, target: str) -> OSINTProviderResult:
         return OSINTProviderResult(
             provider=self.name,
-            status="available",
-            observations=[
-                {
-                    "kind": "osint.passive_dns_reference",
-                    "value": {
-                        "target": target,
-                        "scope_classification": "in_scope",
-                        "collection_method": "existing public DNS evidence",
-                    },
-                }
-            ],
+            status="stub",
+            errors=["Active public-source collection is not implemented."],
         )

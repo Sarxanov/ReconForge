@@ -3,6 +3,8 @@ import sqlite3
 
 import pytest
 
+from reconforge.config import Config
+from reconforge.core.engine import CoreEngine
 from reconforge.core.models import (
     Asset,
     Evidence,
@@ -16,8 +18,6 @@ from reconforge.core.models import (
     ScanResult,
     Severity,
 )
-from reconforge.config import Config
-from reconforge.core.engine import CoreEngine
 from reconforge.integrations.nmap import NmapError
 from reconforge.storage.database import Database
 

@@ -7,15 +7,15 @@ Supply one IPv4/IPv6 address or hostname after one or more module flags. For
 web/TLS-only assessments, an HTTP(S) URL is also accepted:
 
 ```bash
-reconforge -A lab.example.test
-reconforge -scan 192.0.2.10
-reconforge -web -tls lab.example.test
-reconforge -web http://127.0.0.1/
-reconforge -tls https://localhost
-reconforge -dns -web lab.example.test
-reconforge -scan -web 192.0.2.10
-reconforge -dns -osint -tls -map lab.example.test
-reconforge -web -tls -vuln lab.example.test
+reconforge-scope -A lab.example.test
+reconforge-scope -scan 192.0.2.10
+reconforge-scope -web -tls lab.example.test
+reconforge-scope -web http://127.0.0.1/
+reconforge-scope -tls https://localhost
+reconforge-scope -dns -web lab.example.test
+reconforge-scope -scan -web 192.0.2.10
+reconforge-scope -dns -osint -tls -map lab.example.test
+reconforge-scope -web -tls -vuln lab.example.test
 ```
 
 `-A` selects every known module and takes precedence over other flags. Each selected module reports `completed`, `partial`, `failed`, `skipped`,
@@ -51,10 +51,10 @@ prompt asks separately and defaults to denial. Use
 not stop VULN or unrelated modules and is recorded in the assessment report.
 
 ```bash
-reconforge -vuln lab.example.test --approve-dependencies
-reconforge -vuln lab.example.test --non-interactive
-reconforge modules
-reconforge modules --info vuln
+reconforge-scope -vuln lab.example.test --approve-dependencies
+reconforge-scope -vuln lab.example.test --non-interactive
+reconforge-scope modules
+reconforge-scope modules --info vuln
 ```
 
 Reports are automatically generated in Markdown and JSON under `reports/`.
@@ -63,7 +63,7 @@ HTML is available only through explicit `report --format html` or
 `~/.local/share/reconforge/history.sqlite3`. Override paths with:
 
 ```bash
-reconforge -dns lab.example.test --output-dir ./assessment-reports \
+reconforge-scope -dns lab.example.test --output-dir ./assessment-reports \
   --database ./assessment-history.sqlite3
 ```
 
@@ -75,17 +75,17 @@ With no module selected, the CLI prints a concise usage hint. Use `reconforge
 Importing an existing Nmap XML file remains passive:
 
 ```bash
-reconforge analyze --input scan.xml
-reconforge analyze --input scan.xml --format html --output reports
+reconforge-scope analyze --input scan.xml
+reconforge-scope analyze --input scan.xml --format html --output reports
 ```
 
 History and comparison commands remain available:
 
 ```bash
-reconforge history
-reconforge assets
-reconforge report SCAN_ID --format json
-reconforge compare PREVIOUS_SCAN_ID CURRENT_SCAN_ID
+reconforge-scope history
+reconforge-scope assets
+reconforge-scope report SCAN_ID --format json
+reconforge-scope compare PREVIOUS_SCAN_ID CURRENT_SCAN_ID
 ```
 
 These maintenance commands retain their existing legacy command interface.

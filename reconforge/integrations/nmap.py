@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
-from ipaddress import ip_address, ip_network
 import math
 import shutil
 import subprocess
 import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from ipaddress import ip_address, ip_network
 
-from ..core.scope import ResolvedTarget, ScopeManager
 from ..core.models import Evidence, ModuleResult
+from ..core.scope import ResolvedTarget, ScopeManager
 from ..nmap_parser import NmapParseError, ScanResult, parse_nmap_xml_content
 
 MAX_NMAP_XML_BYTES = 10 * 1024 * 1024
@@ -82,25 +82,28 @@ class NmapIntegration:
         checked: list[str] = []
         resolution_metadata: dict[str, list[str]] = {}
         for requested in targets:
-            target = (
+            resolved_target = (
                 requested
                 if isinstance(requested, ResolvedTarget)
                 else scope.resolve_target(requested)
             )
-            scope.validate_resolved(target)
-            if target.hostname:
-                resolution_metadata[target.requested] = list(target.addresses)
-            checked.extend(target.addresses)
+            scope.validate_resolved(resolved_target)
+            if resolved_target.hostname:
+                resolution_metadata[resolved_target.requested] = list(
+                    resolved_target.addresses
+                )
+            checked.extend(resolved_target.addresses)
         address_count = 0
-        for target in checked:
+        for checked_target in checked:
             try:
-                network = ip_network(target, strict=False)
+                network = ip_network(checked_target, strict=False)
             except ValueError:
                 address_count += 1
                 continue
             if network.num_addresses > 256:
                 raise NmapError(
-                    f"Refusing to scan {target}: a single scan is limited to 256 addresses"
+                    f"Refusing to scan {checked_target}: "
+                    "a single scan is limited to 256 addresses"
                 )
             address_count += network.num_addresses
         if address_count > 256:
@@ -143,6 +146,7 @@ class NmapIntegration:
                 "-T3",
                 "-oX",
                 "-",
+                "--",
                 *family_targets,
             ]
             remaining = deadline - time.monotonic()
@@ -185,7 +189,7 @@ class NmapIntegration:
                 continue
             parsed_results.append(family_result)
             xml_digest = hashlib.sha256(
-                f"{family}|{xml_content}".encode("utf-8")
+                f"{family}|{xml_content}".encode()
             ).hexdigest()
             raw_evidence_id = f"nmap-xml-{xml_digest[:20]}"
             if xml_size <= MAX_RAW_XML_EVIDENCE_BYTES:

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import json
 import re
+from dataclasses import dataclass, field
 from urllib.parse import quote
 from urllib.request import Request, urlopen
-import json
 
 
 @dataclass
@@ -40,12 +40,9 @@ class NVDProvider:
             "keywordSearch=" + quote(f"{technology} {version}")
         )
         request = Request(url, headers={"User-Agent": "ReconForge/3.1 (authorized assessment)"})
-        try:
-            with urlopen(request, timeout=timeout) as response:
-                payload = json.loads(response.read(1_000_000).decode("utf-8"))
-        except Exception:
-            raise
-        matches = []
+        with urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read(1_000_000).decode("utf-8"))
+        matches: list[VulnerabilityMatch] = []
         for item in payload.get("vulnerabilities", [])[:20]:
             cve = item.get("cve", {})
             cve_id = cve.get("id", "")
@@ -91,7 +88,7 @@ class VULNModule:
         technologies=None,
         timeout: float = 10.0,
     ) -> VULNInspectionResult:
-        matches = []
+        matches: list[VulnerabilityMatch] = []
         if not technologies:
             return VULNInspectionResult(
                 provider_status="available",
@@ -114,7 +111,7 @@ class VULNModule:
         for name, version in normalized_technologies:
             try:
                 matches.extend(self.provider.lookup(name, version, timeout))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 return VULNInspectionResult(
                     matches=matches,
                     provider_status="failed",

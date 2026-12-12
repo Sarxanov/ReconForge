@@ -8,7 +8,6 @@ from reconforge.core.exceptions import ScopeError
 from reconforge.core.scope import ScopeManager
 from reconforge.integrations.nmap import NmapError, NmapIntegration
 
-
 XML = """<nmaprun scanner="nmap"><host><status state="up"/>
 <address addr="127.0.0.1" addrtype="ipv4"/><ports>
 <port protocol="tcp" portid="80"><state state="open"/>
@@ -31,6 +30,7 @@ def test_nmap_invocation_uses_fixed_args_and_scoped_target():
     assert args[:2] == ["/usr/bin/nmap", "-sV"]
     assert "--version-light" in args
     assert "-oX" in args and "127.0.0.1" in args
+    assert args.index("--") < args.index("127.0.0.1")
     assert result.hosts[0].ports[0].state == "open"
     assert result.metadata["profile"] == "service-light"
     assert result.status == "completed"

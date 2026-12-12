@@ -1,8 +1,8 @@
-# ReconForge 3.1.0
+# ReconForge Scope 3.1.0
 
-**THE PENTESTER'S SWISS ARMY KNIFE**
+**Scoped reconnaissance and security assessment**
 
-ReconForge is a Linux-first command-line toolkit for authorized reconnaissance and non-exploitative security configuration assessment. The CLI accepts a positional target and orchestrates explicitly registered network, web, DNS, and TLS modules into a saved assessment with Markdown and JSON reports.
+ReconForge Scope is a Linux-first command-line toolkit for authorized reconnaissance and non-exploitative security configuration assessment. The CLI accepts a positional target and orchestrates explicitly registered network, web, DNS, and TLS modules into a saved assessment with Markdown and JSON reports.
 
 ReconForge is an assessment aid, not an exploitation framework. It does not implement credential attacks, exploitation, stealth, persistence, or security-control bypasses.
 
@@ -21,7 +21,7 @@ ReconForge is an assessment aid, not an exploitation framework. It does not impl
 - Automatically generate Markdown and JSON reports; HTML remains available only through explicit report export.
 - Present assessment results with Rich tables and a dark-violet accent; piped output stays plain.
 - Load only built-in modules registered in code; arbitrary plugin files are never auto-executed.
-- OSINT provides passive built-in public-source observations; VULN conservatively enriches normalized technology versions through public NVD intelligence; MAP builds the normalized asset graph.
+- OSINT is an experimental provider adapter with no active public-source collection; VULN conservatively enriches normalized technology versions through public NVD intelligence; MAP builds the normalized asset graph.
 - Target-specific authorization is per run and is never loaded from target lists in configuration.
 
 ## Architecture
@@ -55,8 +55,8 @@ The positional CLI and orchestrator are implemented for the currently available 
 - DNS record intelligence uses `dnspython`; Rich provides terminal presentation. Nmap is optional, and pytest is a development dependency.
 
 ```bash
-git clone https://github.com/Sarxanov/ReconForge.git
-cd ReconForge
+git clone https://github.com/PhoenixAze/reconforge-scope.git
+cd reconforge-scope
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
@@ -68,9 +68,9 @@ Install Nmap separately using your distribution's package manager, for example `
 Both entry points are supported:
 
 ```bash
-reconforge --help
-reconforge --version
-reconforge -h
+reconforge-scope --help
+reconforge-scope --version
+reconforge-scope -h
 python -m reconforge
 ```
 
@@ -86,18 +86,18 @@ automatically scanned.
 ## CLI reference and examples
 
 ```bash
-reconforge -A lab.example.test
-reconforge -scan 192.0.2.10
-reconforge -web -tls lab.example.test
-reconforge -web http://127.0.0.1/
-reconforge -tls https://localhost
-reconforge -dns -web lab.example.test
-reconforge -scan -web 192.0.2.10
-reconforge -dns -osint -tls -map lab.example.test
-reconforge -web -tls -vuln lab.example.test
-reconforge --non-interactive -vuln lab.example.test
-reconforge modules
-reconforge modules --info web
+reconforge-scope -A lab.example.test
+reconforge-scope -scan 192.0.2.10
+reconforge-scope -web -tls lab.example.test
+reconforge-scope -web http://127.0.0.1/
+reconforge-scope -tls https://localhost
+reconforge-scope -dns -web lab.example.test
+reconforge-scope -scan -web 192.0.2.10
+reconforge-scope -dns -osint -tls -map lab.example.test
+reconforge-scope -web -tls -vuln lab.example.test
+reconforge-scope --non-interactive -vuln lab.example.test
+reconforge-scope modules
+reconforge-scope modules --info web
 ```
 
 `-A` takes precedence over individual module flags. A target is required when
@@ -118,14 +118,14 @@ missing. Use `--approve-dependencies` to approve it explicitly or
 `--non-interactive` to deny all additional modules safely.
 
 Offline Nmap XML import and history maintenance remain available through
-`reconforge analyze --input scan.xml`, `history`, `assets`, `compare`, and
+`reconforge-scope analyze --input scan.xml`, `history`, `assets`, `compare`, and
 `report`. Legacy commands may still accept `--config`; the positional
 assessment workflow does not use target lists from configuration.
 
 ## Reports and persistence
 
 - **Markdown** includes assessment metadata, scope, summary statistics, assets, open services, web/DNS/TLS results, findings, module execution, recommendations, limitations, and evidence provenance.
-- **HTML** is an explicit export option (`reconforge report ... --format html`), with escaped untrusted data and no remote scripts, stylesheets, or fonts.
+- **HTML** is an explicit export option (`reconforge-scope report ... --format html`), with escaped untrusted data and no remote scripts, stylesheets, or fonts.
 - **JSON** serializes the shared model with stable field names, enum values, nulls, and ISO 8601 timestamps.
 - Reports include module status/duration, evidence-backed normalized observations, sanitized cookie attributes, DNS record/query status, TLS SAN/validation details, and network history comparisons when a prior matching assessment exists.
 - SQLite defaults to `~/.local/share/reconforge/history.sqlite3`; use `--database` to select another path. Reports are written under `reports` by default; use `--output-dir` to change it.
@@ -133,7 +133,7 @@ assessment workflow does not use target lists from configuration.
 
 ## Modules and checks
 
-`reconforge modules` (legacy maintenance command) lists explicitly registered implementations. It does not load external plugins. Header checks report absence as informational and flag clear weak patterns as low-severity potential issues. A service banner is not a confirmed vulnerability.
+`reconforge-scope modules` lists explicitly registered implementations. It does not load external plugins. Header checks report absence as informational and flag clear weak patterns as low-severity potential issues. A service banner is not a confirmed vulnerability.
 
 ## Testing
 

@@ -2,18 +2,33 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
 import hashlib
-from ipaddress import ip_network
 import json
 import logging
 import math
+from collections.abc import Iterable, MutableSequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from ipaddress import ip_network
 from pathlib import Path
-from typing import Iterable
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from ..http_inspector import HttpInspectionResult
+from ..integrations.nmap import NmapError, NmapUnavailableError
+from ..modules.analysis.comparison import compare_scans
+from ..modules.map.module import MAPInspectionResult
+from ..modules.osint.module import OSINTInspectionResult
+from ..modules.security.checks import attach_http_evidence
+from ..modules.vuln.module import VULNInspectionResult
+from ..modules.web.dns import DNSInspectionResult, DNSRecord
+from ..modules.web.tls import TLSInspectionResult
+from ..reporter import generate_report, write_report
+from ..reporting.json_report import generate_json_report
+from ..storage.database import Database
+from .correlation import CorrelationEngine
+from .dependencies import DependencyResolver
 from .exceptions import ModuleUnavailableError, ScopeError
 from .models import (
     Asset,
@@ -21,29 +36,16 @@ from .models import (
     Finding,
     ModuleResult,
     Observation,
-    ReportMetadata,
     Relationship,
+    ReportMetadata,
     ScanResult,
     Severity,
 )
-from .registry import ModuleRegistry, built_in_registry
-from .scope import ResolvedTarget, ScopeManager, normalize_target
-from .dependencies import DependencyResolver
-from .correlation import CorrelationEngine
 from .outcomes import assessment_status
-from ..http_inspector import HttpInspectionResult
-from ..integrations.nmap import NmapError, NmapUnavailableError
-from ..modules.analysis.comparison import compare_scans
-from ..modules.security.checks import attach_http_evidence
-from ..modules.web.dns import DNSInspectionResult, DNSRecord
-from ..modules.web.tls import TLSInspectionResult
-from ..modules.osint.module import OSINTInspectionResult
-from ..modules.vuln.module import VULNInspectionResult
-from ..modules.map.module import MAPInspectionResult
-from ..reporter import generate_report, write_report
-from ..reporting.json_report import generate_json_report
-from ..storage.database import Database
+from .registry import ModuleRegistry, built_in_registry
+from .scope import ScopeManager, normalize_target
 
+logger = logging.getLogger(__name__)
 
 MAX_ENDPOINTS_PER_MODULE = 20
 MODULES = ("scan", "web", "dns", "tls", "osint", "vuln", "map")
@@ -318,6 +320,7 @@ class AssessmentOrchestrator:
                     "skipped",
                     "not_applicable",
                     "unavailable",
+                    "no_data",
                 }:
                     module_status = payload_status
                 else:
@@ -404,8 +407,8 @@ class AssessmentOrchestrator:
                         error=str(exc),
                     )
                 )
-            except Exception as exc:
-                logging.error("Assessment module %s failed: %s", module, exc)
+            except Exception as exc:  # noqa: BLE001
+                logger.error("Assessment module %s failed: %s", module, exc)
                 assessment.module_results.append(
                     ModuleResult(
                         module=module,
@@ -568,7 +571,7 @@ class AssessmentOrchestrator:
                         timeout=max(1.0, min(self.timeout, 60.0 if name == "web" else 30.0)),
                     )
                     outcomes.append(EndpointOutcome(endpoint, payload=result))
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     outcomes.append(
                         EndpointOutcome(
                             endpoint,
@@ -1030,14 +1033,20 @@ class AssessmentOrchestrator:
         if scan_result is not None:
             scan_result.summary["historical_comparison"] = {
                 "available": True,
-                "first_observed_assets": len(comparison["first_observed_assets"]),
-                "previously_observed_assets": len(
+                "first_observed_assets": _collection_length(
+                    comparison["first_observed_assets"]
+                ),
+                "previously_observed_assets": _collection_length(
                     comparison["previously_observed_assets"]
                 ),
-                "new_hosts": len(comparison["new_assets"]),
-                "new_services": len(comparison["new_open_services"]),
-                "changed_services": len(comparison["changed_service_metadata"]),
-                "hosts_no_longer_observed": len(comparison["no_longer_observed_assets"]),
+                "new_hosts": _collection_length(comparison["new_assets"]),
+                "new_services": _collection_length(comparison["new_open_services"]),
+                "changed_services": _collection_length(
+                    comparison["changed_service_metadata"]
+                ),
+                "hosts_no_longer_observed": _collection_length(
+                    comparison["no_longer_observed_assets"]
+                ),
             }
 
     def _previous_network_assessment(
@@ -1076,7 +1085,7 @@ class AssessmentOrchestrator:
                 )
                 paths.append(str(path))
             except (OSError, ValueError) as exc:
-                logging.error("Unable to generate %s report: %s", report_format, exc)
+                logger.error("Unable to generate %s report: %s", report_format, exc)
                 failures.append(f"{report_format}: {exc}")
         return ModuleResult(
             module="reporting",
@@ -1108,13 +1117,13 @@ class AssessmentOrchestrator:
                 )
             except (OSError, ValueError, KeyError) as exc:
                 message = f"{report.format}: final report update failed: {exc}"
-                logging.error(message)
+                logger.error(message)
                 errors.append(message)
         return errors
 
     def _stamp_assets(self, assessment: ScanResult) -> None:
         scope = _normalized_scope(assessment.targets)
-        previous_by_id = {}
+        previous_by_id: dict[tuple[str, str], str] = {}
         for item in self.database.list_scans():
             if item["scan_id"] == assessment.scan_id:
                 continue
@@ -1150,6 +1159,10 @@ def _is_network_assessment(result: ScanResult) -> bool:
     )
 
 
+def _collection_length(value: object) -> int:
+    return len(value) if isinstance(value, (list, tuple, set, dict)) else 0
+
+
 def _merge_results(target: ScanResult, source: ScanResult) -> None:
     evidence_by_id = {item.id: item for item in target.evidence}
     for item in source.evidence:
@@ -1167,16 +1180,17 @@ def _merge_results(target: ScanResult, source: ScanResult) -> None:
     target.findings.extend(source.findings)
     target.module_results.extend(source.module_results)
     target.metadata.update(source.metadata)
-    for collection in (
+    collections: tuple[MutableSequence[Any], ...] = (
         target.assets,
         target.observations,
         target.evidence,
         target.relationships,
         target.findings,
         target.module_results,
-    ):
-        seen = set()
-        unique = []
+    )
+    for collection in collections:
+        seen: set[object] = set()
+        unique: list[Any] = []
         for item in collection:
             identity = getattr(item, "id", getattr(item, "module", None))
             if identity not in seen:

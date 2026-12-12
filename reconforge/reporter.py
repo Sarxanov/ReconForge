@@ -3,21 +3,21 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import os
+from collections.abc import Iterable
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
 from xml.sax.saxutils import escape
 
+from .core.observation_details import format_observation_details
 from .core.outcomes import (
     format_duration_ms,
     module_error_text,
     module_status_description,
     operational_errors,
 )
-from .core.observation_details import format_observation_details
 from .http_inspector import HttpInspectionResult
-from .nmap_parser import ScanResult
+from .nmap_parser import Host, Port, ScanResult
 
 
 def _cell(value: object) -> str:
@@ -45,7 +45,10 @@ def generate_report(
     findings = list(findings_by_id.values())
     assets_by_id = {item.id: item for item in scan.assets}
     assets = list(assets_by_id.values())
-    open_ports_by_key = {}
+    open_ports_by_key: dict[
+        tuple[str, str, int | None],
+        tuple[Host, Port],
+    ] = {}
     for host in scan.hosts:
         for port in host.ports:
             if port.state.lower() == "open":
@@ -85,12 +88,12 @@ def generate_report(
         "",
         "## 2. Executive Summary",
         "",
-        f"Assessment **{_cell(scan.status.upper())}** for the explicitly supplied scope "
-        f"({ _cell(', '.join(scan.targets) or 'not recorded') }).",
+        (f"Assessment **{_cell(scan.status.upper())}** for the explicitly supplied scope "
+        f"({ _cell(', '.join(scan.targets) or 'not recorded') })."),
         "",
-        f"Observed {len(host_addresses)} host(s), {len(assets)} distinct asset(s), "
+        (f"Observed {len(host_addresses)} host(s), {len(assets)} distinct asset(s), "
         f"{len(distinct_open_ports)} open service endpoint(s), and {len(findings)} "
-        "finding(s). No finding does not establish that no vulnerabilities exist.",
+        "finding(s). No finding does not establish that no vulnerabilities exist."),
         "",
         f"Operational errors: **{len(errors)}**.",
         "",
@@ -100,7 +103,7 @@ def generate_report(
         "",
         "| Field | Value |",
         "| --- | --- |",
-        f"| Product | ReconForge 3.1.0 |",
+        "| Product | ReconForge Scope 3.1.0 |",
         f"| Assessment ID | `{_cell(scan.scan_id)}` |",
         f"| Type | {_cell(scan.scan_type)} |",
         f"| Status | {_cell(scan.status)} |",
@@ -169,7 +172,7 @@ def generate_report(
             )
             lines.append(
                 f"- Newly observed since the previous assessment: "
-                f"{len(comparison.get('newly_observed_assets', comparison.get('new_assets', [])))}"
+                f"{len(comparison.get('newly_observed_assets') or comparison.get('new_assets') or [])}"
             )
             lines.append(
                 f"- Assets no longer observed: {len(comparison.get('no_longer_observed_assets', []))}"
@@ -406,11 +409,7 @@ def generate_report(
                 "See "
                 "Module Execution for its operational error details."
             )
-        elif module.status == "skipped":
-            limitations.append(
-                f"**{module.module}**: {module_status_description(module.status)}"
-            )
-        elif module.status == "unavailable":
+        elif module.status == "skipped" or module.status == "unavailable":
             limitations.append(
                 f"**{module.module}**: {module_status_description(module.status)}"
             )

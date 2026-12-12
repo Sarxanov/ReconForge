@@ -1,6 +1,6 @@
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -299,9 +299,9 @@ def test_confirmation_option_is_removed_and_assessment_does_not_prompt(
             "--output-dir",
             str(tmp_path / "reports"),
         ]
-    ) == 0
+    ) == 1
     output = capsys.readouterr().out
-    assert "completed" in output
+    assert "no_data" in output.lower()
     assert "Proceed?" not in output
     assert "\x1b[" not in output
 
@@ -466,9 +466,9 @@ def test_new_cli_uses_only_general_optional_configuration(tmp_path, capsys):
             "--config",
             str(preferences),
         ]
-    ) == 0
+    ) == 1
     output = capsys.readouterr().out
     assert "osint" in output
-    assert "completed" in output.lower()
+    assert "no_data" in output.lower()
     assert (tmp_path / "configured-reports").is_dir()
     assert (tmp_path / "configured-history.sqlite3").is_file()

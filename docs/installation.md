@@ -29,9 +29,9 @@ ReconForge does not install system packages, require root, or automatically run 
 ## Verify
 
 ```bash
-reconforge --help
-reconforge --version
-reconforge -h
+reconforge-scope --help
+reconforge-scope --version
+reconforge-scope -h
 python -m reconforge
 ```
 

@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
+import math
+import ssl
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from http.client import HTTPConnection, HTTPException, HTTPResponse
-import math
 from time import monotonic
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler
-import ssl
-import xml.etree.ElementTree as ET
 
 from .core.exceptions import ScopeError
 from .core.models import Finding
@@ -99,6 +99,8 @@ class _PinnedHTTPConnection(HTTPConnection):
         self.context = context
 
     def connect(self) -> None:
+        if self.timeout is None:
+            raise OSError("HTTP connection timeout is not configured")
         connection = connect_numeric(self.address, self.port, self.timeout)
         try:
             if self.context is not None:
@@ -458,7 +460,7 @@ def _fetch_chain(
 
 def _cookie_metadata(headers) -> list[dict[str, object]]:
     """Extract cookie names and security attributes without retaining values."""
-    cookies = []
+    cookies: list[dict[str, object]] = []
     for key, value in headers:
         if key.lower() != "set-cookie" or len(cookies) >= MAX_COOKIE_HEADERS:
             continue
@@ -552,3 +554,15 @@ def _inspect_public_metadata(
 
 
 inspect_url = inspect_http_url
+
+
+class WebInspector:
+    name = "web.inspect"
+    version = "2.0"
+    description = "Bounded scoped HTTP inspection, public metadata, and security-header analysis."
+    category = "web"
+
+    def run(self, url, scope, *, timeout=10.0, confirmed=False):
+        return inspect_http_url(
+            url, timeout=timeout, scope=scope, confirmed=confirmed
+        )

@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Iterator
 import json
 import os
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from ..core.models import ReportMetadata, ScanResult
-
 
 SCHEMA_VERSION = 2
 
@@ -182,20 +182,24 @@ class Database:
                 raise ValueError(
                     f"Observation {item.id} references missing asset {item.asset_id}"
                 )
-        for item in result.relationships:
+        for relationship in result.relationships:
             missing = {
-                item.source_asset_id,
-                item.target_asset_id,
+                relationship.source_asset_id,
+                relationship.target_asset_id,
             } - asset_ids
             if missing:
                 raise ValueError(
-                    f"Relationship {item.id} references missing assets: "
+                    f"Relationship {relationship.id} references missing assets: "
                     + ", ".join(sorted(missing))
                 )
-        references = [
+        references: list[tuple[str, list[str]]] = [
             (item.id, item.evidence_ids)
-            for item in (*result.observations, *result.relationships, *result.findings)
+            for item in result.observations
         ]
+        references.extend(
+            (item.id, item.evidence_ids) for item in result.relationships
+        )
+        references.extend((item.id, item.evidence_ids) for item in result.findings)
         if any(not item.evidence_ids for item in result.findings):
             raise ValueError("Every finding must reference supporting evidence")
         for item_id, identifiers in references:
@@ -371,7 +375,7 @@ class Database:
                 ],
             )
 
-    def list_scans(self) -> list[dict[str, object]]:
+    def list_scans(self) -> list[dict[str, Any]]:
         with self._connection() as connection:
             rows = connection.execute(
                 """SELECT scan_id, start_time, end_time, scan_type, targets_json, status

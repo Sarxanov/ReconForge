@@ -13,7 +13,7 @@ from .provider import OSINTProviderResult, PublicDNSProvider
 class OSINTInspectionResult:
     target: str
     providers: list[OSINTProviderResult] = field(default_factory=list)
-    status: str = "completed"
+    status: str = "no_data"
 
     @property
     def error(self) -> str:
@@ -28,7 +28,7 @@ class OSINTInspectionResult:
 class OSINTModule:
     name = "osint.public"
     version = "3.1"
-    description = "Passive public-source intelligence with provenance and scope classification."
+    description = "Experimental passive-provider adapter; no active public-source collection."
     category = "osint"
 
     def __init__(self, providers=None) -> None:
@@ -49,7 +49,7 @@ class OSINTModule:
         for provider in self.providers:
             try:
                 providers.append(provider.run(canonical))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 providers.append(
                     OSINTProviderResult(
                         provider=getattr(provider, "name", provider.__class__.__name__),
@@ -57,7 +57,7 @@ class OSINTModule:
                         errors=[str(exc) or exc.__class__.__name__],
                     )
                 )
-        status = "partial" if any(
+        status = "no_data" if any(
             provider.status not in {"available", "completed"} for provider in providers
         ) else "completed"
         return OSINTInspectionResult(target=canonical, providers=providers, status=status)

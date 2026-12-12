@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from .models import ScanResult
 
-
 _NON_ERROR_STATUSES = {
     "skipped",
     "not_applicable",
     "unavailable",
     "awaiting_approval",
     "denied",
+    "no_data",
 }
 _STATUS_DESCRIPTIONS = {
     "completed": "Applicable checks completed.",
@@ -21,6 +21,7 @@ _STATUS_DESCRIPTIONS = {
     "unavailable": "Not provided in this release.",
     "awaiting_approval": "Waiting for explicit approval; not executed.",
     "denied": "Explicitly denied; the dependency was not executed.",
+    "no_data": "The module ran but produced no usable data.",
 }
 
 
@@ -48,6 +49,7 @@ def assessment_status(
         "partial",
         "skipped",
         "unavailable",
+        "no_data",
         "awaiting_approval",
         "denied",
     }:
@@ -135,7 +137,7 @@ def format_duration_ms(value: object) -> str:
     if value is None:
         return "not recorded"
     try:
-        seconds = max(0.0, float(value) / 1000)
+        seconds = max(0.0, float(str(value)) / 1000)
     except (TypeError, ValueError):
         return "not recorded"
     if seconds >= 60:

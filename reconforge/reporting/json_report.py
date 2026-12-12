@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import json
 
-from ..core.outcomes import operational_errors
 from ..core.models import ScanResult
 from ..core.observation_details import (
     format_observation_details,
     sanitize_observation_value,
 )
+from ..core.outcomes import operational_errors
 
 
 def generate_json_report(scan: ScanResult) -> str:
