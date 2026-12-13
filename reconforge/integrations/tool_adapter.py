@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import shutil
 import subprocess
 import uuid
@@ -29,6 +30,10 @@ class ToolAdapterError(RuntimeError):
 
 class ToolScopeError(ToolAdapterError):
     """The requested target was not authorized by the configured scope."""
+
+
+class ToolBinaryMismatchError(ToolAdapterError):
+    """The discovered executable does not match the expected tool binary."""
 
 
 @dataclass(frozen=True)
@@ -111,9 +116,11 @@ class ToolAdapter:
             raise ToolAdapterError(
                 f"unable to detect {self.name} version: {exc}"
             ) from exc
-        output = result.stdout or result.stderr or ""
+        combined = "\n".join(
+            part for part in (result.stdout or "", result.stderr or "") if part
+        )
         first_line = next(
-            (line.strip() for line in output.splitlines() if line.strip()), ""
+            (line.strip() for line in combined.splitlines() if line.strip()), ""
         )
         if result.returncode:
             raise ToolAdapterError(
@@ -132,6 +139,15 @@ class ToolAdapter:
             )
         try:
             version = self.get_version()
+        except ToolBinaryMismatchError as exc:
+            return ToolStatus(
+                self.name,
+                False,
+                path=self.executable,
+                version=f"wrong binary ({exc})",
+                mode="active" if self.active else "passive",
+                install_hint=self.install_hint,
+            )
         except ToolAdapterError as exc:
             version = f"unknown ({exc})"
         return ToolStatus(
@@ -230,6 +246,8 @@ class ToolAdapter:
         options: Sequence[str] = (),
         *,
         stdin_targets: bool = False,
+        target_flag: str | None = None,
+        target_suffix: str = "",
     ) -> list[str]:
         """Build a command after validating its target and confirmation state."""
         if isinstance(target, str):
@@ -240,6 +258,17 @@ class ToolAdapter:
             raise ToolAdapterError("multiple targets require stdin_targets=True")
         if not targets or len(targets) > 256:
             raise ToolAdapterError("target list must contain between 1 and 256 items")
+        if target_flag is not None and (
+            not isinstance(target_flag, str)
+            or not target_flag
+            or any(char.isspace() or char == "\0" for char in target_flag)
+        ):
+            raise ToolAdapterError("target_flag must be a non-empty option token")
+        if not isinstance(target_suffix, str) or any(
+            char.isspace() or char in _SHELL_METACHARACTERS or char == "\0"
+            for char in target_suffix
+        ):
+            raise ToolAdapterError("target_suffix contains unsafe characters")
         validated_targets: list[str] = []
         decisions: list[dict[str, str]] = []
         for item in targets:
@@ -256,7 +285,11 @@ class ToolAdapter:
         executable = self.executable or self.executable_name
         command = [executable, *option_items]
         if not stdin_targets:
-            command.append(validated_targets[0])
+            formatted_target = f"{validated_targets[0]}{target_suffix}"
+            if target_flag is not None:
+                command.extend([target_flag, formatted_target])
+            else:
+                command.append(formatted_target)
         target_context = ", ".join(validated_targets)
         decision_context = json.dumps(decisions, sort_keys=True)
         expected_input = (
@@ -336,6 +369,19 @@ class ToolAdapter:
             )
         try:
             version = self.get_version()
+        except ToolBinaryMismatchError as exc:
+            error = str(exc)
+            evidence = self._record_audit(
+                target=target,
+                command=command_tuple,
+                version="",
+                decision=decision,
+                status="skipped",
+                error=error,
+            )
+            return ToolExecution(
+                "skipped", command_tuple, error=error, evidence=evidence
+            )
         except ToolAdapterError:
             version = "unknown"
         try:
@@ -479,6 +525,110 @@ def _as_text(value: str | bytes | None) -> str:
     return (
         value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value
     )
+
+
+def _is_projectdiscovery_httpx_output(output: str, returncode: int) -> bool:
+    if returncode != 0:
+        return False
+    cleaned = output.strip()
+    if not cleaned:
+        return False
+    lowered = cleaned.lower()
+    python_markers = (
+        "no such option",
+        "usage: httpx",
+        "httpx, version",
+        "python-httpx",
+        "try 'httpx --help'",
+    )
+    return not any(marker in lowered for marker in python_markers)
+
+
+class HttpxToolAdapter(ToolAdapter):
+    """ToolAdapter that verifies ProjectDiscovery httpx via `httpx -version`."""
+
+    def __init__(
+        self,
+        *,
+        install_hint: str = (
+            "Install with: go install github.com/projectdiscovery/httpx/cmd/httpx@latest"
+        ),
+        scope: ScopeManager,
+        active: bool = True,
+        authorized: bool = False,
+        dry_run: bool = False,
+        executable: str | None = None,
+        settings: ToolSettings | None = None,
+        config_path: str | Path | None = None,
+    ) -> None:
+        super().__init__(
+            "httpx",
+            install_hint=install_hint,
+            scope=scope,
+            active=active,
+            authorized=authorized,
+            dry_run=dry_run,
+            executable=executable or "httpx",
+            version_args=("-version",),
+            settings=settings,
+            config_path=config_path,
+        )
+
+    def _probe_version(self, executable_path: str) -> tuple[bool, str]:
+        try:
+            result = subprocess.run(
+                [executable_path, *self.version_args],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                shell=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ToolAdapterError(
+                f"unable to detect {self.name} version: {exc}"
+            ) from exc
+        combined = "\n".join(
+            part for part in (result.stdout or "", result.stderr or "") if part
+        )
+        first_line = next(
+            (line.strip() for line in combined.splitlines() if line.strip()), ""
+        )
+        return _is_projectdiscovery_httpx_output(combined, result.returncode), first_line
+
+    def get_version(self) -> str:
+        if not self.is_installed():
+            raise ToolAdapterError(f"tool not installed: {self.name}")
+        ok, line = self._probe_version(self.executable)
+        if ok:
+            return line or "version unknown"
+        for candidate in _path_executables(self.executable_name):
+            if candidate == self.executable:
+                continue
+            cand_ok, cand_line = self._probe_version(candidate)
+            if cand_ok:
+                self.executable = candidate
+                return cand_line or "version unknown"
+        raise ToolBinaryMismatchError(
+            "detected httpx binary is not ProjectDiscovery httpx (verified via `httpx -version`)"
+        )
+
+
+def _path_executables(executable_name: str) -> list[str]:
+    if os.path.sep in executable_name or (os.path.altsep and os.path.altsep in executable_name):
+        return []
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if not directory:
+            continue
+        candidate = os.path.join(directory, executable_name)
+        if candidate in seen:
+            continue
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            seen.add(candidate)
+            candidates.append(candidate)
+    return candidates
 
 
 def format_tool_status_table(adapters: Sequence[ToolAdapter]) -> str:

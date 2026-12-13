@@ -48,18 +48,97 @@ See [docs/architecture.md](docs/architecture.md) for the responsibility boundari
 The positional CLI and orchestrator are implemented for the currently available modules. See
 [docs/modules.md](docs/modules.md) for implemented and unavailable module status.
 
-## Example output
+## Terminal and report design
+
+Terminal output and HTML reports share one centralized theme module (`reconforge/theme.py`) for status colors, symbols, severity palette, and section labels:
+
+- **Terminal UI (Rich):**
+  - Compact banner at the start of runs (hidden with `-q` / `--quiet`).
+  - Live per-module progress rows updated as modules start and complete.
+  - Consistent status colors and symbols (`completed` green `✓` / `[+]`, `partial` yellow `!` / `[!]`, `skipped` dim `-` / `[-]` with reason, `no_data` cyan `o` / `[o]`, `failed` red `✗` / `[x]` with reason), automatically switching to ASCII borders and symbols when `--no-color` is passed or output is non-TTY.
+  - End-of-run summary panel with counts by severity (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFORMATIONAL`) and a severity-sorted findings table.
+- **Self-contained HTML report (`--format html`):**
+  - Single offline file with inline CSS and JS (zero CDN or external assets).
+  - Top KPI summary cards, inline SVG severity bar chart, collapsible `<details>` sections, sticky table headers, dark theme with `@media (prefers-color-scheme: light)` support (plus theme toggle), `@media print` stylesheet, and HTML escaping of all tool-provided data.
+
+### Example terminal output
 
 ```text
-$ reconforge-scope -web -tls lab.example.test
-MODULE       STATUS      OBSERVATIONS
-web          completed   12
-tls          completed   1
+╭────────────────────────────── RECONFORGE SCOPE ──────────────────────────────╮
+│ RECONFORGE SCOPE v3.1.0                                                      │
+│ Authorized reconnaissance and security assessment · target: 192.0.2.10         │
+╰──────────────────────────────────────────────────────────────────────────────╯
+  scan             ✓ completed (1.42s, 4 obs)
+  web              ✓ completed (0.61s, 6 obs)
+  vuln             ✓ completed (0.11s, 2 obs)
 
-TLS: TLSv1.3 / TLS_AES_256_GCM_SHA384 (256-bit)
-Certificate expires: Jan  1 00:00:00 2035 GMT
-Saved assessment: 4d48a6eb...
-Reports: reconforge-4d48a6eb.md, reconforge-4d48a6eb.json
+╭────────────────────────── Summary (✓ completed) ─────────────────────────────╮
+│ Overall: ✓ completed | 2 asset(s) | 2 open port(s) | 2 finding(s) | 0 error  │
+│ Severity breakdown: CRITICAL: 1 | HIGH: 0 | MEDIUM: 1 | LOW: 0 | INFO: 0    │
+│ markdown: reports/reconforge-fixture-demo-001.md                             │
+│ json: reports/reconforge-fixture-demo-001.json                               │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+### Example report generated from fixture data
+
+Generated from `tests/fixtures/sample_scan.xml`, `tests/fixtures/web_httpx.jsonl`, and `tests/fixtures/vuln_nuclei.jsonl`:
+
+```markdown
+# ReconForge Assessment Report
+
+## 2. Executive Summary
+
+Assessment **COMPLETED** for the explicitly supplied scope (192.0.2.10, 192.0.2.11).
+
+Observed 2 host(s), 0 distinct asset(s), 2 open service endpoint(s), and 2 finding(s). No finding does not establish that no vulnerabilities exist.
+
+Operational errors: **0**.
+
+Open services: **2**
+
+## 3. Assessment Overview
+
+| Field | Value |
+| --- | --- |
+| Product | ReconForge Scope 3.1.0 |
+| Assessment ID | `fixture-demo-001` |
+| Type | nmap |
+| Status | completed |
+| Scope | 192.0.2.10, 192.0.2.11 |
+| Total assessment duration | 2.14s |
+| Input | tests/fixtures/sample_scan.xml |
+
+## 6. Open Ports and Services
+
+| Host | Port | Protocol | Service | Product | Version |
+| --- | ---: | --- | --- | --- | --- |
+| 192.0.2.10 | 22 | tcp | ssh | OpenSSH | 9.0 |
+| 192.0.2.10 | 443 | tcp | https | nginx | 1.24 |
+
+## 7. Web Assessment
+
+### Web Fingerprinting (httpx)
+
+| URL | HTTP status | Title | Server | Technologies |
+| --- | ---: | --- | --- | --- |
+| https://example.test/ | 200 | Example Portal | nginx/1.25.4 | Nginx:1.25.4, Bootstrap |
+
+## 10. Security Findings
+
+### [CRITICAL] [CVE-2021-41773] Apache HTTP Server 2.4.49 - Path Traversal
+- Affected asset: `https://app.example.test/cgi-bin/.%2e/.%2e/etc/passwd?token=%5Bredacted%5D`
+- Category: nuclei
+- Confidence: observed
+- Evidence: template_id=CVE-2021-41773; matched_url=https://app.example.test/cgi-bin/.%2e/.%2e/etc/passwd?token=%5Bredacted%5D; matcher=passwd
+- References: https://httpd.apache.org/security/vulnerabilities_24.html, https://nvd.nist.gov/vuln/detail/CVE-2021-41773
+
+### [MEDIUM] [exposed-panel-example] Admin Login Panel
+- Affected asset: `https://app.example.test/admin/login`
+- Category: nuclei
+- Confidence: observed
+- Evidence: template_id=exposed-panel-example; matched_url=https://app.example.test/admin/login
+- References: https://owasp.org/www-project-top-ten/
 ```
 
 ## Requirements and installation

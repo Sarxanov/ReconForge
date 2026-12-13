@@ -6,12 +6,13 @@ import hashlib
 import json
 import logging
 import math
-from collections.abc import Iterable, MutableSequence
+from collections.abc import Callable, Iterable, Mapping, MutableSequence, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from ipaddress import ip_network
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -22,8 +23,15 @@ from ..modules.map.module import MAPInspectionResult
 from ..modules.osint.module import OSINTInspectionResult
 from ..modules.security.checks import attach_http_evidence
 from ..modules.vuln.module import VULNInspectionResult
+from ..modules.vuln.tools import (
+    VulnToolResult,
+    extract_product_versions,
+    extract_recorded_ports,
+    run_vuln_tools,
+)
 from ..modules.web.dns import DNSInspectionResult, DNSRecord
 from ..modules.web.tls import TLSInspectionResult
+from ..modules.web.tools import WebToolResult, run_web_tools, split_httpx_technology
 from ..reporter import generate_report, write_report
 from ..reporting.json_report import generate_json_report
 from ..storage.database import Database
@@ -91,6 +99,94 @@ class EndpointBatch:
 
 
 @dataclass
+class WebModuleBatch:
+    """Combined payload from in-process HTTP inspection and external web tools."""
+
+    endpoint_batch: EndpointBatch | None = None
+    tool_results: list[WebToolResult] = field(default_factory=list)
+    source_assessment_id: str = ""
+
+    @property
+    def error(self) -> str:
+        errors: list[str] = []
+        if self.endpoint_batch and self.endpoint_batch.error:
+            errors.append(self.endpoint_batch.error)
+        for item in self.tool_results:
+            if item.errors and item.status in {"failed", "partial", "skipped"}:
+                errors.append(f"{item.tool}: {'; '.join(item.errors)}")
+        return "; ".join(errors)
+
+    @property
+    def status(self) -> str:
+        statuses: list[str] = []
+        if self.endpoint_batch is not None:
+            statuses.append(self.endpoint_batch.status)
+        statuses.extend(item.status for item in self.tool_results)
+        if not statuses:
+            return "no_data"
+        if all(status == "completed" for status in statuses):
+            return "completed"
+        if all(status == "failed" for status in statuses):
+            return "failed"
+        if all(status == "skipped" for status in statuses):
+            return "skipped"
+        if all(status == "no_data" for status in statuses):
+            return "no_data"
+        if any(status == "partial" for status in statuses):
+            return "partial"
+        if any(status in {"failed", "skipped"} for status in statuses):
+            return "partial"
+        return "completed"
+
+
+@dataclass
+class VulnModuleBatch:
+    """Combined payload from CPE intelligence and -vuln external tool adapters."""
+
+    cpe_result: VULNInspectionResult | None = None
+    tool_results: list[VulnToolResult] = field(default_factory=list)
+    source_assessment_id: str = ""
+
+    @property
+    def error(self) -> str:
+        errors: list[str] = []
+        if self.cpe_result and self.cpe_result.error and self.cpe_result.status in {
+            "failed",
+            "partial",
+            "skipped",
+        }:
+            errors.append(self.cpe_result.error)
+        for item in self.tool_results:
+            if item.errors and item.status in {"failed", "partial", "skipped"}:
+                errors.append(f"{item.tool}: {'; '.join(item.errors)}")
+        return "; ".join(errors)
+
+    @property
+    def status(self) -> str:
+        statuses: list[str] = []
+        if self.cpe_result is not None:
+            statuses.append(self.cpe_result.status)
+        statuses.extend(item.status for item in self.tool_results)
+        if not statuses:
+            return "no_data"
+        if all(status == "completed" for status in statuses):
+            return "completed"
+        if all(status == "failed" for status in statuses):
+            return "failed"
+        if all(status == "skipped" for status in statuses):
+            return "skipped"
+        if all(status == "not_applicable" for status in statuses):
+            return "not_applicable"
+        if all(status == "no_data" for status in statuses):
+            return "no_data"
+        if any(status == "partial" for status in statuses):
+            return "partial"
+        if any(status in {"failed", "skipped"} for status in statuses):
+            return "partial"
+        return "completed"
+
+
+@dataclass
 class ModuleTask:
     started_at: str
     entry: ModuleEntry | None = None
@@ -110,6 +206,7 @@ class AssessmentOrchestrator:
         registry: ModuleRegistry | None = None,
         timeout: float = 10.0,
         dependency_approver=None,
+        progress_callback: Callable[[str, str, dict[str, Any]], None] | None = None,
     ) -> None:
         if not math.isfinite(timeout) or timeout <= 0 or timeout > 3600:
             raise ValueError(
@@ -123,6 +220,8 @@ class AssessmentOrchestrator:
             self.registry,
             approver=dependency_approver,
         )
+        self.progress_callback = progress_callback
+        self._progress_lock = Lock()
 
     def run(
         self,
@@ -131,6 +230,17 @@ class AssessmentOrchestrator:
         *,
         confirmed: bool = False,
         scope: ScopeManager | None = None,
+        authorized: bool = False,
+        dry_run: bool = False,
+        web_steps: Iterable[str] | None = None,
+        vuln_steps: Iterable[str] | None = None,
+        explicit_endpoints: Iterable[str] | None = None,
+        source_assessment_id: str = "",
+        source_scan: ScanResult | None = None,
+        recorded_ports: Mapping[str, Sequence[tuple[str, int]]] | None = None,
+        product_versions: Sequence[Mapping[str, Any]] | None = None,
+        config_path: str | Path | None = None,
+        progress_callback: Callable[[str, str, dict[str, Any]], None] | None = None,
     ) -> ScanResult:
         """Execute selected modules independently for a single authorized target."""
         requested = tuple(dict.fromkeys(selected_modules))
@@ -163,21 +273,77 @@ class AssessmentOrchestrator:
         else:
             canonical_target = scope.validate_target(identity.canonical, resolve=False)
         assessment_target = _safe_target(canonical_target)
+        normalized_web_steps = (
+            tuple(
+                dict.fromkeys(
+                    str(step).strip().lower()
+                    for step in web_steps
+                    if str(step).strip()
+                )
+            )
+            if web_steps is not None
+            else ("inspect",)
+        ) or ("inspect",)
+        normalized_vuln_steps = (
+            tuple(
+                dict.fromkeys(
+                    str(step).strip().lower()
+                    for step in vuln_steps
+                    if str(step).strip()
+                )
+            )
+            if vuln_steps is not None
+            else ("cpe",)
+        ) or ("cpe",)
+        normalized_explicit_endpoints = tuple(
+            dict.fromkeys(
+                str(endpoint).strip()
+                for endpoint in (explicit_endpoints or ())
+                if str(endpoint).strip()
+            )
+        )
         started = _now()
         assessment = ScanResult(
             scan_type="assessment",
             targets=[assessment_target],
             start_time=started,
         )
+        bypass_vuln_dependency = (
+            "vuln" in selected and "cpe" not in normalized_vuln_steps
+        )
+        plan_selected = (
+            [alias for alias in selected if alias != "vuln"]
+            if bypass_vuln_dependency
+            else selected
+        )
         plan = self.dependency_resolver.plan(
-            selected,
+            plan_selected,
             scan=assessment,
             target=assessment_target,
             scope=scope,
         )
-        execution_modules = plan.execution_order
+        if bypass_vuln_dependency:
+            planned_order = list(plan.execution_order)
+            if "vuln" not in planned_order:
+                if "map" in planned_order:
+                    planned_order.insert(planned_order.index("map"), "vuln")
+                else:
+                    planned_order.append("vuln")
+            execution_modules = tuple(planned_order)
+        else:
+            execution_modules = plan.execution_order
         requested_aliases = tuple(dict.fromkeys((*selected, *unavailable_selected)))
         assessment.metadata["selected_modules"] = list(requested_aliases)
+        if source_assessment_id:
+            assessment.metadata["source_assessment_id"] = source_assessment_id
+        if "web" in selected and (
+            web_steps is not None or normalized_web_steps != ("inspect",)
+        ):
+            assessment.metadata["web_steps"] = list(normalized_web_steps)
+        if "vuln" in selected and (
+            vuln_steps is not None or normalized_vuln_steps != ("cpe",)
+        ):
+            assessment.metadata["vuln_steps"] = list(normalized_vuln_steps)
         assessment.metadata["approved_dependency_modules"] = list(
             plan.approved_modules
         )
@@ -189,16 +355,47 @@ class AssessmentOrchestrator:
             for decision in plan.decisions
             if decision.status == "denied"
         ]
+        callback = progress_callback or self.progress_callback
+
+        def emit_progress(event: str, module_name: str, payload_info: dict[str, Any]) -> None:
+            if callback is None:
+                return
+            with self._progress_lock:
+                try:
+                    callback(event, module_name, payload_info)
+                except Exception:  # noqa: BLE001
+                    logger.debug("Progress callback error ignored", exc_info=True)
+
         self._record_dependency_states(assessment, plan)
+        for dep_item in assessment.module_results:
+            emit_progress(
+                "finish",
+                dep_item.module,
+                {
+                    "status": dep_item.status,
+                    "duration_ms": 0.0,
+                    "observation_count": 0,
+                    "error": dep_item.error,
+                },
+            )
         for alias in unavailable_selected:
-            assessment.module_results.append(
-                ModuleResult(
-                    alias,
-                    "unavailable",
-                    started_at=_now(),
-                    ended_at=_now(),
-                    error=f"No implementation is registered for module {alias}.",
-                )
+            unavail = ModuleResult(
+                alias,
+                "unavailable",
+                started_at=_now(),
+                ended_at=_now(),
+                error=f"No implementation is registered for module {alias}.",
+            )
+            assessment.module_results.append(unavail)
+            emit_progress(
+                "finish",
+                alias,
+                {
+                    "status": "unavailable",
+                    "duration_ms": 0.0,
+                    "observation_count": 0,
+                    "error": unavail.error,
+                },
             )
 
         executor = ThreadPoolExecutor(
@@ -208,6 +405,7 @@ class AssessmentOrchestrator:
         pending = set(execution_modules)
         completed: set[str] = set()
         execution_order = list(execution_modules)
+        emit_progress("plan", "", {"modules": execution_order})
 
         def schedule_ready() -> None:
             ready = self._ready_modules(
@@ -231,7 +429,7 @@ class AssessmentOrchestrator:
                     else serial[:1]
                 )
             for alias in ready:
-                tasks[alias] = self._prepare_module_task(
+                task = self._prepare_module_task(
                     alias,
                     canonical_target,
                     identity,
@@ -239,8 +437,21 @@ class AssessmentOrchestrator:
                     execution_modules,
                     assessment,
                     executor,
+                    authorized=authorized,
+                    dry_run=dry_run,
+                    web_steps=normalized_web_steps,
+                    vuln_steps=normalized_vuln_steps,
+                    explicit_endpoints=normalized_explicit_endpoints,
+                    source_assessment_id=source_assessment_id,
+                    source_scan=source_scan,
+                    recorded_ports=recorded_ports,
+                    product_versions=product_versions,
+                    config_path=config_path,
                 )
+                tasks[alias] = task
                 pending.remove(alias)
+                if task.immediate_result is None:
+                    emit_progress("start", alias, {"started_at": task.started_at})
 
         schedule_ready()
         remaining_modules = set(execution_modules)
@@ -272,6 +483,19 @@ class AssessmentOrchestrator:
             module_started = task.started_at
             if task.immediate_result is not None:
                 assessment.module_results.append(task.immediate_result)
+                emit_progress(
+                    "finish",
+                    module,
+                    {
+                        "status": task.immediate_result.status,
+                        "duration_ms": _elapsed_ms(
+                            task.immediate_result.started_at,
+                            task.immediate_result.ended_at,
+                        ),
+                        "observation_count": 0,
+                        "error": task.immediate_result.error,
+                    },
+                )
                 completed.add(self.registry.canonical_name(module))
                 schedule_ready()
                 continue
@@ -317,6 +541,16 @@ class AssessmentOrchestrator:
                         summary=summary,
                     )
                 )
+                emit_progress(
+                    "finish",
+                    module,
+                    {
+                        "status": module_status,
+                        "duration_ms": summary["duration_ms"],
+                        "observation_count": summary["observation_count"],
+                        "error": error,
+                    },
+                )
                 completed.add(self.registry.canonical_name(module))
                 schedule_ready()
             except NmapUnavailableError as exc:
@@ -344,6 +578,16 @@ class AssessmentOrchestrator:
                             error="Nmap did not run, so no XML was available to parse.",
                         ),
                     ]
+                )
+                emit_progress(
+                    "finish",
+                    module,
+                    {
+                        "status": "unavailable",
+                        "duration_ms": _elapsed_ms(module_started, _now()),
+                        "observation_count": 0,
+                        "error": str(exc),
+                    },
                 )
                 completed.add(self.registry.canonical_name(module))
                 schedule_ready()
@@ -380,6 +624,16 @@ class AssessmentOrchestrator:
                         ),
                     ]
                 )
+                emit_progress(
+                    "finish",
+                    module,
+                    {
+                        "status": "failed",
+                        "duration_ms": _elapsed_ms(module_started, _now()),
+                        "observation_count": 0,
+                        "error": str(exc),
+                    },
+                )
                 completed.add(self.registry.canonical_name(module))
                 schedule_ready()
             except ModuleUnavailableError as exc:
@@ -392,16 +646,37 @@ class AssessmentOrchestrator:
                         error=str(exc),
                     )
                 )
+                emit_progress(
+                    "finish",
+                    module,
+                    {
+                        "status": "unavailable",
+                        "duration_ms": _elapsed_ms(module_started, _now()),
+                        "observation_count": 0,
+                        "error": str(exc),
+                    },
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.error("Assessment module %s failed: %s", module, exc)
+                err_msg = str(exc) or exc.__class__.__name__
                 assessment.module_results.append(
                     ModuleResult(
                         module=module,
                         status="failed",
                         started_at=module_started,
                         ended_at=_now(),
-                        error=str(exc) or exc.__class__.__name__,
+                        error=err_msg,
                     )
+                )
+                emit_progress(
+                    "finish",
+                    module,
+                    {
+                        "status": "failed",
+                        "duration_ms": _elapsed_ms(module_started, _now()),
+                        "observation_count": 0,
+                        "error": err_msg,
+                    },
                 )
                 completed.add(self.registry.canonical_name(module))
                 schedule_ready()
@@ -529,6 +804,8 @@ class AssessmentOrchestrator:
             }
             if not prerequisites <= completed_aliases:
                 continue
+            if alias == "vuln" and "scan" in execution_set and "scan" not in completed_aliases:
+                continue
             if metadata.execution_mode == "analysis" and any(
                 self.registry.get(other).metadata.execution_mode != "analysis"
                 and other not in completed_aliases
@@ -547,6 +824,17 @@ class AssessmentOrchestrator:
         execution_modules: tuple[str, ...],
         assessment: ScanResult,
         executor: ThreadPoolExecutor,
+        *,
+        authorized: bool = False,
+        dry_run: bool = False,
+        web_steps: tuple[str, ...] = ("inspect",),
+        vuln_steps: tuple[str, ...] = ("cpe",),
+        explicit_endpoints: tuple[str, ...] = (),
+        source_assessment_id: str = "",
+        source_scan: ScanResult | None = None,
+        recorded_ports: Mapping[str, Sequence[tuple[str, int]]] | None = None,
+        product_versions: Sequence[Mapping[str, Any]] | None = None,
+        config_path: str | Path | None = None,
     ) -> ModuleTask:
         started = _now()
         try:
@@ -596,6 +884,8 @@ class AssessmentOrchestrator:
                 ),
             )
         for dependency in entry.metadata.dependencies:
+            if alias == "vuln" and "cpe" not in vuln_steps:
+                continue
             dependency_entry = self.registry.get(dependency)
             if not any(
                 requirement.provided_output
@@ -633,6 +923,8 @@ class AssessmentOrchestrator:
                 identity.is_url,
                 execution_modules,
                 assessment,
+                scope=scope,
+                explicit_endpoints=explicit_endpoints if alias == "web" else (),
             )
             if not endpoints:
                 return ModuleTask(
@@ -646,7 +938,16 @@ class AssessmentOrchestrator:
                         error=reason,
                     ),
                 )
+        elif alias == "vuln" and explicit_endpoints:
+            endpoints = [
+                scope.validate_url(endpoint) for endpoint in explicit_endpoints
+            ]
         timeout = min(self.timeout, float(entry.metadata.default_timeout))
+        if alias == "vuln" and any(
+            step in {"nuclei", "searchsploit", "nmap_vuln", "nse_vuln", "nse"}
+            for step in vuln_steps
+        ):
+            timeout = self.timeout
         future = executor.submit(
             self._run_module,
             alias,
@@ -656,6 +957,15 @@ class AssessmentOrchestrator:
             endpoints,
             assessment=assessment,
             timeout=timeout,
+            authorized=authorized,
+            dry_run=dry_run,
+            web_steps=web_steps,
+            vuln_steps=vuln_steps,
+            source_assessment_id=source_assessment_id,
+            source_scan=source_scan,
+            recorded_ports=recorded_ports,
+            product_versions=product_versions,
+            config_path=config_path,
         )
         return ModuleTask(
             started_at=started,
@@ -714,8 +1024,23 @@ class AssessmentOrchestrator:
             )
 
     def _select_endpoints(
-        self, name, target, is_url, selected, assessment
+        self,
+        name,
+        target,
+        is_url,
+        selected,
+        assessment,
+        *,
+        scope: ScopeManager | None = None,
+        explicit_endpoints: Iterable[str] = (),
     ) -> tuple[list[str], str, str]:
+        if name == "web" and explicit_endpoints:
+            validated: list[str] = []
+            for endpoint in explicit_endpoints:
+                validated.append(
+                    scope.validate_url(endpoint) if scope is not None else endpoint
+                )
+            return list(dict.fromkeys(validated)), "", ""
         if is_url:
             if name == "tls" and not target.lower().startswith("https://"):
                 return [], "TLS requires an explicitly supplied HTTPS URL.", "not_applicable"
@@ -754,6 +1079,15 @@ class AssessmentOrchestrator:
         *,
         assessment=None,
         timeout: float | None = None,
+        authorized: bool = False,
+        dry_run: bool = False,
+        web_steps: tuple[str, ...] = ("inspect",),
+        vuln_steps: tuple[str, ...] = ("cpe",),
+        source_assessment_id: str = "",
+        source_scan: ScanResult | None = None,
+        recorded_ports: Mapping[str, Sequence[tuple[str, int]]] | None = None,
+        product_versions: Sequence[Mapping[str, Any]] | None = None,
+        config_path: str | Path | None = None,
     ):
         timeout = timeout or self.timeout
         if name == "scan":
@@ -774,7 +1108,56 @@ class AssessmentOrchestrator:
                 confirmed=True,
                 timeout=max(1.0, min(timeout, 60.0)),
             )
-        if name in {"web", "tls"}:
+        if name == "web":
+            requested_endpoints = list(endpoints or ())
+            endpoint_batch: EndpointBatch | None = None
+            if "inspect" in web_steps:
+                outcomes = []
+                for endpoint in requested_endpoints[:MAX_ENDPOINTS_PER_MODULE]:
+                    try:
+                        scope.validate_url(endpoint)
+                        result = module.run(
+                            endpoint,
+                            scope,
+                            confirmed=True,
+                            timeout=max(1.0, min(timeout, 60.0)),
+                        )
+                        outcomes.append(EndpointOutcome(endpoint, payload=result))
+                    except Exception as exc:  # noqa: BLE001
+                        outcomes.append(
+                            EndpointOutcome(
+                                endpoint,
+                                error=str(exc) or exc.__class__.__name__,
+                            )
+                        )
+                outcomes.extend(
+                    EndpointOutcome(
+                        endpoint,
+                        error=f"Endpoint limit reached ({MAX_ENDPOINTS_PER_MODULE}); not inspected.",
+                    )
+                    for endpoint in requested_endpoints[MAX_ENDPOINTS_PER_MODULE:]
+                )
+                endpoint_batch = EndpointBatch(name, outcomes)
+            tool_steps = [
+                step for step in web_steps if step in {"httpx", "katana", "ffuf"}
+            ]
+            if not tool_steps:
+                return endpoint_batch
+            tool_results = run_web_tools(
+                requested_endpoints,
+                scope,
+                steps=tool_steps,
+                authorized=authorized,
+                dry_run=dry_run,
+                config_path=config_path,
+                timeout=max(1.0, min(timeout, 3600.0)),
+            )
+            return WebModuleBatch(
+                endpoint_batch=endpoint_batch,
+                tool_results=tool_results,
+                source_assessment_id=source_assessment_id,
+            )
+        if name == "tls":
             outcomes = []
             requested_endpoints = list(endpoints or ())
             for endpoint in requested_endpoints[:MAX_ENDPOINTS_PER_MODULE]:
@@ -784,7 +1167,7 @@ class AssessmentOrchestrator:
                         endpoint,
                         scope,
                         confirmed=True,
-                        timeout=max(1.0, min(timeout, 60.0 if name == "web" else 30.0)),
+                        timeout=max(1.0, min(timeout, 30.0)),
                     )
                     outcomes.append(EndpointOutcome(endpoint, payload=result))
                 except Exception as exc:  # noqa: BLE001
@@ -810,15 +1193,69 @@ class AssessmentOrchestrator:
                 timeout=max(1.0, min(timeout, 3600.0)),
             )
         if name == "vuln":
-            technologies = [
-                item.value
-                for item in (assessment.observations if assessment else [])
-                if item.kind == "web.technology_hint"
+            cpe_result: VULNInspectionResult | None = None
+            if "cpe" in vuln_steps:
+                technologies = [
+                    item.value
+                    for item in (assessment.observations if assessment else [])
+                    if item.kind == "web.technology_hint"
+                ]
+                if not technologies and source_scan is not None:
+                    technologies = [
+                        item.value
+                        for item in source_scan.observations
+                        if item.kind == "web.technology_hint"
+                    ]
+                cpe_result = module.run(
+                    target,
+                    technologies=technologies,
+                    timeout=max(1.0, min(timeout, 60.0)),
+                )
+            tool_steps = [
+                step
+                for step in vuln_steps
+                if step in {"nuclei", "searchsploit", "nmap_vuln", "nse_vuln", "nse"}
             ]
-            return module.run(
-                target,
-                technologies=technologies,
-                timeout=max(1.0, min(timeout, 60.0)),
+            if not tool_steps:
+                return cpe_result
+            if endpoints:
+                nuclei_targets = list(endpoints)
+            elif "://" in target:
+                nuclei_targets = [target]
+            else:
+                discovered = (
+                    _discovered_endpoints(target, "web", assessment)
+                    if assessment is not None
+                    else []
+                )
+                if not discovered and source_scan is not None:
+                    discovered = _discovered_endpoints(target, "web", source_scan)
+                nuclei_targets = discovered or [target]
+            combined_pv = [
+                *list(product_versions or ()),
+                *extract_product_versions(source_scan, scope=scope),
+                *extract_product_versions(assessment, scope=scope),
+            ]
+            effective_ports = (
+                recorded_ports
+                if recorded_ports is not None
+                else extract_recorded_ports(source_scan, scope=scope)
+            )
+            tool_results = run_vuln_tools(
+                nuclei_targets,
+                scope,
+                steps=tool_steps,
+                product_versions=combined_pv,
+                recorded_ports=effective_ports,
+                authorized=authorized,
+                dry_run=dry_run,
+                config_path=config_path,
+                timeout=max(1.0, min(timeout, 3600.0)),
+            )
+            return VulnModuleBatch(
+                cpe_result=cpe_result,
+                tool_results=tool_results,
+                source_assessment_id=source_assessment_id,
             )
         if name == "map":
             return module.run(assessment or ScanResult(targets=[target]))
@@ -832,6 +1269,36 @@ class AssessmentOrchestrator:
         )
 
     def _normalize_payload_legacy(self, name, payload, target, assessment_id):
+        if isinstance(payload, WebModuleBatch):
+            result = ScanResult(scan_type="web", targets=[target])
+            if payload.endpoint_batch is not None:
+                normalized_batch = self._normalize_payload_legacy(
+                    "web", payload.endpoint_batch, target, assessment_id
+                )
+                _merge_results(result, normalized_batch)
+            self._merge_web_tool_results(
+                result,
+                payload.tool_results,
+                target,
+                assessment_id,
+                payload.source_assessment_id,
+            )
+            return result
+        if isinstance(payload, VulnModuleBatch):
+            result = ScanResult(scan_type="vuln", targets=[target])
+            if payload.cpe_result is not None:
+                normalized_cpe = self._normalize_payload_legacy(
+                    "vuln", payload.cpe_result, target, assessment_id
+                )
+                _merge_results(result, normalized_cpe)
+            self._merge_vuln_tool_results(
+                result,
+                payload.tool_results,
+                target,
+                assessment_id,
+                payload.source_assessment_id,
+            )
+            return result
         if isinstance(payload, EndpointBatch):
             result = ScanResult(scan_type=name, targets=[target])
             endpoint_results = []
@@ -1247,6 +1714,275 @@ class AssessmentOrchestrator:
         )
         return evidence_id, observation_id
 
+    def _merge_web_tool_results(
+        self,
+        result: ScanResult,
+        tool_results: list[WebToolResult],
+        target: str,
+        assessment_id: str,
+        source_assessment_id: str,
+    ) -> None:
+        seen_assets = {asset.id for asset in result.assets}
+        seen_evidence = {item.id for item in result.evidence}
+        operational = list(result.metadata.get("operational_errors", []))
+        web_tools_meta: dict[str, Any] = {
+            "steps": [],
+            "tools": {},
+            "httpx": [],
+            "katana": [],
+            "ffuf": [],
+            "out_of_scope_urls": [],
+        }
+        if source_assessment_id:
+            web_tools_meta["source_assessment_id"] = source_assessment_id
+
+        kind_by_tool = {
+            "httpx": "web.httpx_fingerprint",
+            "katana": "web.crawled_url",
+            "ffuf": "web.discovered_content",
+        }
+        for tool_result in tool_results:
+            web_tools_meta["steps"].append(tool_result.tool)
+            web_tools_meta["tools"][tool_result.tool] = {
+                "status": tool_result.status,
+                "targets": list(tool_result.targets),
+                "record_count": len(tool_result.records),
+                "errors": list(tool_result.errors),
+                "out_of_scope_urls": list(tool_result.out_of_scope_urls),
+            }
+            web_tools_meta["out_of_scope_urls"].extend(tool_result.out_of_scope_urls)
+            for item in tool_result.evidence:
+                if item.id not in seen_evidence:
+                    result.evidence.append(item)
+                    seen_evidence.add(item.id)
+            tool_evidence_ids = [item.id for item in tool_result.evidence]
+            if tool_result.status in {"failed", "partial"} and tool_result.errors:
+                operational.append(
+                    {
+                        "component": tool_result.tool,
+                        "target": _safe_target(", ".join(tool_result.targets) or target),
+                        "error": "; ".join(tool_result.errors),
+                    }
+                )
+            kind = kind_by_tool.get(tool_result.tool, f"web.{tool_result.tool}")
+            for record in tool_result.records:
+                record_url = str(record.get("url") or "")
+                parsed_url = urlsplit(record_url)
+                hostname = parsed_url.hostname or target
+                endpoint_port = parsed_url.port or (
+                    443 if parsed_url.scheme.lower() == "https" else 80
+                )
+                asset_id = f"web:{hostname}:{endpoint_port}"
+                if asset_id not in seen_assets:
+                    result.assets.append(
+                        Asset(
+                            id=asset_id,
+                            address=hostname,
+                            hostname=hostname,
+                            asset_type="web",
+                            metadata={"url": record_url},
+                        )
+                    )
+                    seen_assets.add(asset_id)
+                if tool_result.tool in {"httpx", "katana", "ffuf"}:
+                    web_tools_meta[tool_result.tool].append(dict(record))
+                self._attach_web_tool_observation(
+                    result,
+                    assessment_id,
+                    tool_result.tool,
+                    asset_id,
+                    kind,
+                    dict(record),
+                    tool_evidence_ids,
+                )
+                if tool_result.tool == "httpx":
+                    for tech in record.get("technologies", []):
+                        tech_name, tech_version = split_httpx_technology(str(tech))
+                        if not tech_name:
+                            continue
+                        hint = {
+                            "name": tech_name,
+                            "version": tech_version,
+                            "endpoint": record_url,
+                            "detection_source": "httpx",
+                            "confidence": "observed",
+                        }
+                        self._attach_web_tool_observation(
+                            result,
+                            assessment_id,
+                            "httpx",
+                            asset_id,
+                            "web.technology_hint",
+                            hint,
+                            tool_evidence_ids,
+                        )
+                    server_banner = str(record.get("server") or "").strip()
+                    if server_banner:
+                        self._attach_web_tool_observation(
+                            result,
+                            assessment_id,
+                            "httpx",
+                            asset_id,
+                            "web.technology_hint",
+                            {
+                                "name": server_banner,
+                                "endpoint": record_url,
+                                "detection_source": "httpx server header",
+                                "confidence": "observed",
+                            },
+                            tool_evidence_ids,
+                        )
+        web_tools_meta["out_of_scope_urls"] = sorted(
+            set(web_tools_meta["out_of_scope_urls"])
+        )
+        result.metadata["web_tools"] = web_tools_meta
+        if operational:
+            result.metadata["operational_errors"] = operational
+
+    def _attach_web_tool_observation(
+        self,
+        result: ScanResult,
+        assessment_id: str,
+        source: str,
+        asset_id: str,
+        kind: str,
+        value: dict[str, Any],
+        tool_evidence_ids: list[str],
+    ) -> None:
+        if not tool_evidence_ids:
+            self._add_observation(
+                result, assessment_id, source, asset_id, kind, value
+            )
+            return
+        serialized = json.dumps(value, sort_keys=True, default=str)
+        observed_at = _now()
+        digest = hashlib.sha256(
+            f"{source}|{kind}|{asset_id}|{serialized}|{len(result.observations)}".encode()
+        ).hexdigest()[:20]
+        result.observations.append(
+            Observation(
+                id=f"observation-{digest}",
+                asset_id=asset_id,
+                kind=kind,
+                value=value,
+                source=source,
+                evidence_ids=list(tool_evidence_ids),
+                observed_at=observed_at,
+            )
+        )
+
+    def _merge_vuln_tool_results(
+        self,
+        result: ScanResult,
+        tool_results: list[VulnToolResult],
+        target: str,
+        assessment_id: str,
+        source_assessment_id: str,
+    ) -> None:
+        seen_assets = {asset.id for asset in result.assets}
+        seen_evidence = {item.id for item in result.evidence}
+        seen_findings = {item.id for item in result.findings}
+        operational = list(result.metadata.get("operational_errors", []))
+        vuln_tools_meta: dict[str, Any] = {
+            "steps": [],
+            "tools": {},
+            "nuclei": [],
+            "searchsploit": [],
+            "nmap_vuln": [],
+            "out_of_scope_targets": [],
+            "notes": [],
+        }
+        if source_assessment_id:
+            vuln_tools_meta["source_assessment_id"] = source_assessment_id
+
+        for tool_result in tool_results:
+            vuln_tools_meta["steps"].append(tool_result.tool)
+            vuln_tools_meta["tools"][tool_result.tool] = {
+                "status": tool_result.status,
+                "targets": list(tool_result.targets),
+                "record_count": len(tool_result.records),
+                "finding_count": len(tool_result.findings),
+                "errors": list(tool_result.errors),
+                "out_of_scope_targets": list(tool_result.out_of_scope_targets),
+                "note": tool_result.note,
+            }
+            if tool_result.note and tool_result.note not in vuln_tools_meta["notes"]:
+                vuln_tools_meta["notes"].append(tool_result.note)
+            vuln_tools_meta["out_of_scope_targets"].extend(
+                tool_result.out_of_scope_targets
+            )
+            for item in tool_result.evidence:
+                if item.id not in seen_evidence:
+                    result.evidence.append(item)
+                    seen_evidence.add(item.id)
+            tool_evidence_ids = [item.id for item in tool_result.evidence]
+            if tool_result.status in {"failed", "partial"} and tool_result.errors:
+                operational.append(
+                    {
+                        "component": tool_result.tool,
+                        "target": _safe_target(", ".join(tool_result.targets) or target),
+                        "error": "; ".join(tool_result.errors),
+                    }
+                )
+            if tool_result.tool in {"nuclei", "searchsploit", "nmap_vuln"}:
+                vuln_tools_meta[tool_result.tool].extend(
+                    dict(record) for record in tool_result.records
+                )
+            for obs_entry in tool_result.observations:
+                kind = str(obs_entry.get("kind") or f"vuln.{tool_result.tool}")
+                val = dict(obs_entry.get("value") or {})
+                asset_id = _vuln_observation_asset_id(
+                    tool_result.tool, obs_entry, val, target
+                )
+                if asset_id not in seen_assets:
+                    result.assets.append(
+                        _build_vuln_asset(asset_id, val, target)
+                    )
+                    seen_assets.add(asset_id)
+                obs_evidence_ids = [
+                    eid
+                    for eid in (obs_entry.get("evidence_ids") or tool_evidence_ids)
+                    if eid in seen_evidence
+                ] or tool_evidence_ids
+                self._attach_web_tool_observation(
+                    result,
+                    assessment_id,
+                    tool_result.tool,
+                    asset_id,
+                    kind,
+                    val,
+                    obs_evidence_ids,
+                )
+            for finding in tool_result.findings:
+                if finding.id in seen_findings:
+                    continue
+                valid_eids = [
+                    eid for eid in finding.evidence_ids if eid in seen_evidence
+                ]
+                if not valid_eids:
+                    valid_eids = list(tool_evidence_ids)
+                if not valid_eids:
+                    fallback_id, _ = self._add_observation(
+                        result,
+                        assessment_id,
+                        tool_result.tool,
+                        finding.affected_asset or target,
+                        f"vuln.{tool_result.tool}",
+                        {"title": finding.title, "evidence": finding.evidence},
+                    )
+                    seen_evidence.add(fallback_id)
+                    valid_eids = [fallback_id]
+                finding.evidence_ids = valid_eids
+                seen_findings.add(finding.id)
+                result.findings.append(finding)
+
+        vuln_tools_meta["out_of_scope_targets"] = sorted(
+            set(vuln_tools_meta["out_of_scope_targets"])
+        )
+        result.metadata["vuln_tools"] = vuln_tools_meta
+        if operational:
+            result.metadata["operational_errors"] = operational
+
     def _add_network_history(self, assessment: ScanResult) -> None:
         previous = self._previous_network_assessment(assessment)
         scan_result = next(
@@ -1446,7 +2182,7 @@ def _merge_results(target: ScanResult, source: ScanResult) -> None:
 
 
 def _payload_error(payload) -> str:
-    if isinstance(payload, EndpointBatch):
+    if isinstance(payload, (EndpointBatch, WebModuleBatch, VulnModuleBatch)):
         return payload.error
     error = getattr(payload, "error", "") or ""
     if isinstance(payload, HttpInspectionResult):
@@ -1472,6 +2208,28 @@ def _payload_error(payload) -> str:
 
 
 def _payload_summary(module, payload):
+    if isinstance(payload, VulnModuleBatch):
+        summary: dict[str, Any] = {}
+        if payload.cpe_result is not None:
+            summary["cpe_matches"] = len(payload.cpe_result.matches)
+        summary["vuln_tools"] = {
+            item.tool: {
+                "status": item.status,
+                "records": len(item.records),
+                "findings": len(item.findings),
+            }
+            for item in payload.tool_results
+        }
+        return summary
+    if isinstance(payload, WebModuleBatch):
+        summary: dict[str, Any] = {}
+        if payload.endpoint_batch is not None:
+            summary.update(_payload_summary(module, payload.endpoint_batch))
+        summary["web_tools"] = {
+            item.tool: {"status": item.status, "records": len(item.records)}
+            for item in payload.tool_results
+        }
+        return summary
     if isinstance(payload, EndpointBatch):
         return {
             "endpoints": len(payload.outcomes),
@@ -1663,6 +2421,59 @@ def _finding_id(target: str, check: str) -> str:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _vuln_observation_asset_id(
+    tool_name: str,
+    obs_entry: dict[str, Any],
+    val: dict[str, Any],
+    default_target: str,
+) -> str:
+    if obs_entry.get("asset_id"):
+        return str(obs_entry["asset_id"])
+    if tool_name == "nuclei":
+        matched = str(val.get("matched_url") or "")
+        if "://" in matched:
+            parsed = urlsplit(matched)
+            host = parsed.hostname or default_target
+            port = parsed.port or (
+                443 if parsed.scheme.lower() == "https" else 80
+            )
+            return f"web:{host}:{port}"
+    if tool_name == "searchsploit":
+        affected = str(val.get("affected_asset") or "").strip()
+        if affected:
+            return affected
+    return default_target
+
+
+def _build_vuln_asset(asset_id: str, val: dict[str, Any], default_target: str) -> Asset:
+    if asset_id.startswith("web:"):
+        parts = asset_id.split(":", 2)
+        host = parts[1] if len(parts) > 1 else default_target
+        return Asset(
+            id=asset_id,
+            address=host,
+            hostname=host,
+            asset_type="web",
+            metadata={"url": str(val.get("matched_url") or "")},
+        )
+    if "://" in asset_id:
+        host = urlsplit(asset_id).hostname or default_target
+        return Asset(
+            id=asset_id,
+            address=host,
+            hostname=host,
+            asset_type="web",
+            metadata={"url": asset_id},
+        )
+    addr = asset_id
+    return Asset(
+        id=asset_id,
+        address=addr,
+        hostname=addr if "." in addr and not _is_ip(addr) else "",
+        asset_type="ip" if _is_ip(addr) else "host",
+    )
 
 
 def _elapsed_ms(start: str, end: str) -> float:

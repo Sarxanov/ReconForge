@@ -75,6 +75,63 @@ def format_observation_details(observation: Observation) -> str:
             _add(fields, label, value.get(key))
     elif observation.kind == "web.security_header":
         fields.extend(_header_fields(value))
+    elif observation.kind == "web.httpx_fingerprint":
+        _add(fields, "URL", value.get("url"))
+        _add(fields, "HTTP status", value.get("status_code"))
+        _add(fields, "title", value.get("title"))
+        _add(fields, "server", value.get("server"))
+        technologies = value.get("technologies")
+        if isinstance(technologies, (list, tuple)) and technologies:
+            _add(fields, "technologies", ", ".join(map(str, technologies)))
+        _add(fields, "content type", value.get("content_type"))
+        _add(fields, "content length", value.get("content_length"))
+    elif observation.kind == "web.crawled_url":
+        _add(fields, "method", value.get("method"))
+        _add(fields, "URL", value.get("url"))
+        _add(fields, "HTTP status", value.get("status_code"))
+        _add(fields, "source URL", value.get("source_url"))
+        _add(fields, "tag", value.get("tag"))
+        _add(fields, "content type", value.get("content_type"))
+    elif observation.kind == "web.discovered_content":
+        _add(fields, "URL", value.get("url"))
+        _add(fields, "input", value.get("input"))
+        _add(fields, "HTTP status", value.get("status_code"))
+        _add(fields, "length", value.get("length"))
+        _add(fields, "words", value.get("words"))
+        _add(fields, "lines", value.get("lines"))
+        _add(fields, "content type", value.get("content_type"))
+        _add(fields, "redirect", value.get("redirect_location"))
+    elif observation.kind == "vuln.nuclei_finding":
+        _add(fields, "template ID", value.get("template_id"))
+        _add(fields, "name", value.get("name"))
+        _add(fields, "severity", value.get("severity"))
+        _add(fields, "matched URL", value.get("matched_url"))
+        refs = value.get("references")
+        if isinstance(refs, (list, tuple)) and refs:
+            _add(fields, "references", ", ".join(map(str, refs)))
+        tags = value.get("tags")
+        if isinstance(tags, (list, tuple)) and tags:
+            _add(fields, "tags", ", ".join(map(str, tags)))
+    elif observation.kind == "vuln.searchsploit_match":
+        _add(fields, "classification", value.get("classification"))
+        _add(fields, "EDB-ID", value.get("edb_id"))
+        _add(fields, "title", value.get("title"))
+        _add(fields, "product", value.get("product"))
+        _add(fields, "version", value.get("version"))
+        refs = value.get("references")
+        if isinstance(refs, (list, tuple)) and refs:
+            _add(fields, "references", ", ".join(map(str, refs)))
+        _add(fields, "note", value.get("note"))
+    elif observation.kind == "vuln.nmap_nse":
+        _add(fields, "script ID", value.get("script_id"))
+        _add(fields, "port", value.get("port"))
+        _add(fields, "protocol", value.get("protocol"))
+        _add(fields, "state", value.get("state"))
+        _add(fields, "title", value.get("title"))
+        cves = value.get("cves")
+        if isinstance(cves, (list, tuple)) and cves:
+            _add(fields, "CVEs", ", ".join(map(str, cves)))
+        _add(fields, "output", value.get("output"))
     else:
         _generic_fields(fields, value, observation.kind.lower())
 

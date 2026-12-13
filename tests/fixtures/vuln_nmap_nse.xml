@@ -1,0 +1,28 @@
+<?xml version="1.0"?>
+<nmaprun scanner="nmap" args="nmap -sV --version-light -T3 --script vuln -p 80,443 -oX - -- 192.0.2.10" start="1700000100">
+  <host>
+    <status state="up"/>
+    <address addr="192.0.2.10" addrtype="ipv4"/>
+    <hostnames><hostname name="app.example.test" type="user"/></hostnames>
+    <ports>
+      <port protocol="tcp" portid="80">
+        <state state="open"/>
+        <service name="http" product="Apache httpd" version="2.4.49" conf="10"/>
+        <script id="http-vuln-cve2021-41773" output="&#xa;  VULNERABLE:&#xa;  Apache HTTP Server 2.4.49 Path Traversal&#xa;    State: VULNERABLE&#xa;    IDs:  CVE:CVE-2021-41773&#xa;    References:&#xa;      https://nvd.nist.gov/vuln/detail/CVE-2021-41773&#xa;">
+          <table key="CVE-2021-41773">
+            <elem key="title">Apache HTTP Server 2.4.49 Path Traversal</elem>
+            <elem key="state">VULNERABLE</elem>
+          </table>
+        </script>
+      </port>
+      <port protocol="tcp" portid="443">
+        <state state="open"/>
+        <service name="https" product="nginx" version="1.24.0" conf="10"/>
+        <script id="http-csrf" output="Couldn't find any CSRF vulnerabilities."/>
+      </port>
+    </ports>
+    <hostscript>
+      <script id="smb-vuln-ms17-010" output="NOT VULNERABLE"/>
+    </hostscript>
+  </host>
+</nmaprun>

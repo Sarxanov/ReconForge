@@ -1,0 +1,4 @@
+{"timestamp":"2026-01-01T00:00:00Z","request":{"method":"GET","endpoint":"https://example.test/assets/app.js?api_key=fixture-secret","tag":"script","source":"https://example.test/"},"response":{"status_code":200,"headers":{"Content-Type":"application/javascript"}}}
+{"request":{"method":"POST","endpoint":"https://example.test/api/search","tag":"form","source":"https://example.test/"},"response":{"status_code":200,"headers":{"content-type":"application/json"}}}
+{"request":{"method":"GET","endpoint":"https://example.test/assets/app.js?api_key=fixture-secret","tag":"script","source":"https://example.test/"},"response":{"status_code":200}}
+{"request":{"method":"GET","endpoint":"https://outside.example.invalid/tracker.js","tag":"script","source":"https://example.test/"},"response":{"status_code":200}}

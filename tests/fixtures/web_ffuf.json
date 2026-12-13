@@ -1,0 +1,49 @@
+{
+  "commandline": "ffuf -u https://example.test/FUZZ -w words.txt",
+  "results": [
+    {
+      "input": {"FUZZ": "admin"},
+      "position": 1,
+      "status": 302,
+      "length": 180,
+      "words": 12,
+      "lines": 4,
+      "content-type": "text/html",
+      "redirectlocation": "https://example.test/login?session=fixture-secret",
+      "url": "https://example.test/admin"
+    },
+    {
+      "input": {"FUZZ": "robots.txt"},
+      "position": 2,
+      "status": 200,
+      "length": 64,
+      "words": 6,
+      "lines": 3,
+      "content-type": "text/plain",
+      "redirectlocation": "",
+      "url": "https://example.test/robots.txt"
+    },
+    {
+      "input": {"FUZZ": "admin"},
+      "position": 1,
+      "status": 302,
+      "length": 180,
+      "words": 12,
+      "lines": 4,
+      "content-type": "text/html",
+      "redirectlocation": "",
+      "url": "https://example.test/admin"
+    },
+    {
+      "input": {"FUZZ": "external"},
+      "position": 3,
+      "status": 200,
+      "length": 42,
+      "words": 4,
+      "lines": 1,
+      "content-type": "text/plain",
+      "redirectlocation": "",
+      "url": "https://outside.example.invalid/external"
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+{"url":"https://example.test/","status_code":200,"title":"Example Portal","webserver":"nginx/1.25.4","tech":["Nginx:1.25.4","Bootstrap"],"content_type":"text/html","content_length":1024}
+{"url":"https://app.example.test/login?token=fixture-secret&next=home","status-code":302,"title":"Login","server":"caddy","technologies":[{"name":"Caddy","version":"2.7.6"}],"content-type":"text/html","content-length":512}
+{"url":"https://example.test/","status_code":200,"title":"Duplicate Entry"}
+{"url":"https://failed.example.test/","failed":true,"status_code":0}
+{"url":"https://outside.example.invalid/","status_code":200,"title":"Out Of Scope","webserver":"apache","tech":["Apache"]}

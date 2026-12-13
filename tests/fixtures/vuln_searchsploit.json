@@ -1,0 +1,27 @@
+{
+  "SEARCH": "Apache 2.4.49",
+  "DB_PATH_EXPLOIT": "/usr/share/exploitdb",
+  "RESULTS_EXPLOIT": [
+    {
+      "Title": "Apache HTTP Server 2.4.49 - Path Traversal & Remote Code Execution (RCE)",
+      "EDB-ID": "50383",
+      "Date_Published": "2021-10-05",
+      "Author": "Lucas Souza",
+      "Type": "webapps",
+      "Platform": "multiple",
+      "Path": "/usr/share/exploitdb/exploits/multiple/webapps/50383.sh",
+      "Codes": "CVE-2021-41773"
+    },
+    {
+      "Title": "Apache HTTP Server 2.4.49/2.4.50 - Path Traversal (Metasploit)",
+      "EDB-ID": "50512",
+      "Date_Published": "2021-11-12",
+      "Author": "Metasploit",
+      "Type": "remote",
+      "Platform": "linux",
+      "Path": "/usr/share/exploitdb/exploits/linux/remote/50512.rb",
+      "Codes": "CVE-2021-41773;CVE-2021-42013"
+    }
+  ],
+  "RESULTS_SHELLCODE": []
+}

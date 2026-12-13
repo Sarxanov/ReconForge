@@ -270,6 +270,11 @@ def generate_report(
     else:
         lines.append("No open ports were recorded; this is not evidence that no services exist.")
     lines.extend(["", "## 7. Web Assessment", ""])
+    web_tools = (
+        scan.metadata.get("web_tools")
+        if isinstance(scan.metadata.get("web_tools"), dict)
+        else None
+    )
     if web_items:
         lines.extend(
             [
@@ -291,7 +296,7 @@ def generate_report(
                 )
                 + " |"
             )
-    else:
+    elif web_tools is None:
         web_module = module_by_name.get("web")
         if web_module:
             lines.append(
@@ -306,6 +311,126 @@ def generate_report(
             )
         else:
             lines.append("Web assessment was not requested.")
+    if isinstance(web_tools, dict):
+        if web_tools.get("source_assessment_id"):
+            lines.extend(
+                [
+                    "",
+                    f"Reused in-scope targets from assessment `{_cell(web_tools['source_assessment_id'])}`.",
+                ]
+            )
+        tools_meta = (
+            web_tools.get("tools")
+            if isinstance(web_tools.get("tools"), dict)
+            else {}
+        )
+        httpx_rows = web_tools.get("httpx") or []
+        if "httpx" in tools_meta or httpx_rows:
+            lines.extend(["", "### Web Fingerprinting (httpx)", ""])
+            httpx_meta = tools_meta.get("httpx") if isinstance(tools_meta.get("httpx"), dict) else {}
+            if httpx_rows:
+                lines.extend(
+                    [
+                        "| URL | HTTP status | Title | Server | Technologies |",
+                        "| --- | ---: | --- | --- | --- |",
+                    ]
+                )
+                for item in httpx_rows:
+                    lines.append(
+                        "| "
+                        + " | ".join(
+                            _cell(value)
+                            for value in (
+                                item.get("url") or "—",
+                                item.get("status_code") or "—",
+                                item.get("title") or "—",
+                                item.get("server") or "—",
+                                ", ".join(map(str, item.get("technologies") or ())) or "—",
+                            )
+                        )
+                        + " |"
+                    )
+            else:
+                status = httpx_meta.get("status", "no_data")
+                errs = "; ".join(httpx_meta.get("errors", []))
+                lines.append(
+                    f"httpx status: **{_cell(status)}**"
+                    + (f" — {_reason(errs)}" if errs else "")
+                    + "."
+                )
+        katana_rows = web_tools.get("katana") or []
+        if "katana" in tools_meta or katana_rows:
+            lines.extend(["", "### Web Crawling (katana)", ""])
+            katana_meta = tools_meta.get("katana") if isinstance(tools_meta.get("katana"), dict) else {}
+            if katana_rows:
+                lines.extend(
+                    [
+                        "| Method | URL | HTTP status | Source URL | Content type |",
+                        "| --- | --- | ---: | --- | --- |",
+                    ]
+                )
+                for item in katana_rows:
+                    lines.append(
+                        "| "
+                        + " | ".join(
+                            _cell(value)
+                            for value in (
+                                item.get("method") or "GET",
+                                item.get("url") or "—",
+                                item.get("status_code") or "—",
+                                item.get("source_url") or "—",
+                                item.get("content_type") or "—",
+                            )
+                        )
+                        + " |"
+                    )
+            else:
+                status = katana_meta.get("status", "no_data")
+                errs = "; ".join(katana_meta.get("errors", []))
+                lines.append(
+                    f"katana status: **{_cell(status)}**"
+                    + (f" — {_reason(errs)}" if errs else "")
+                    + "."
+                )
+        ffuf_rows = web_tools.get("ffuf") or []
+        if "ffuf" in tools_meta or ffuf_rows:
+            lines.extend(["", "### Content Discovery (ffuf)", ""])
+            ffuf_meta = tools_meta.get("ffuf") if isinstance(tools_meta.get("ffuf"), dict) else {}
+            if ffuf_rows:
+                lines.extend(
+                    [
+                        "| URL | Input | HTTP status | Length | Words | Redirect |",
+                        "| --- | --- | ---: | ---: | ---: | --- |",
+                    ]
+                )
+                for item in ffuf_rows:
+                    lines.append(
+                        "| "
+                        + " | ".join(
+                            _cell(value)
+                            for value in (
+                                item.get("url") or "—",
+                                item.get("input") or "—",
+                                item.get("status_code") or "—",
+                                item.get("length") if item.get("length") is not None else "—",
+                                item.get("words") if item.get("words") is not None else "—",
+                                item.get("redirect_location") or "—",
+                            )
+                        )
+                        + " |"
+                    )
+            else:
+                status = ffuf_meta.get("status", "no_data")
+                errs = "; ".join(ffuf_meta.get("errors", []))
+                lines.append(
+                    f"ffuf status: **{_cell(status)}**"
+                    + (f" — {_reason(errs)}" if errs else "")
+                    + "."
+                )
+        out_of_scope_urls = web_tools.get("out_of_scope_urls") or []
+        if out_of_scope_urls:
+            lines.extend(["", "Out-of-scope URLs excluded from processing:"])
+            lines.extend(f"- `{_cell(url)}`" for url in out_of_scope_urls)
     lines.extend(["", "## 8. DNS Assessment", ""])
     dns = scan.metadata.get("dns")
     if isinstance(dns, dict):
@@ -389,6 +514,14 @@ def generate_report(
                     f"- Confidence: {_cell(finding.confidence)}",
                     f"- Evidence: {_cell(finding.evidence or 'no evidence text recorded')}",
                     f"- Evidence IDs: {_cell(', '.join(finding.evidence_ids) or 'not linked')}",
+                ]
+            )
+            if finding.references:
+                lines.append(
+                    f"- References: {_cell(', '.join(finding.references))}"
+                )
+            lines.extend(
+                [
                     f"- Recommendation: {_cell(finding.recommendation)}",
                     "",
                     _cell(finding.description),
@@ -399,6 +532,153 @@ def generate_report(
         lines.append(
             "No findings were recorded. This does not establish that no vulnerabilities exist."
         )
+    vuln_tools = (
+        scan.metadata.get("vuln_tools")
+        if isinstance(scan.metadata.get("vuln_tools"), dict)
+        else None
+    )
+    if isinstance(vuln_tools, dict):
+        tools_meta = (
+            vuln_tools.get("tools")
+            if isinstance(vuln_tools.get("tools"), dict)
+            else {}
+        )
+        nuclei_rows = vuln_tools.get("nuclei") or []
+        if "nuclei" in tools_meta or nuclei_rows:
+            lines.extend(["", "### Nuclei Checks (nuclei)", ""])
+            nuclei_meta = (
+                tools_meta.get("nuclei")
+                if isinstance(tools_meta.get("nuclei"), dict)
+                else {}
+            )
+            if nuclei_rows:
+                lines.extend(
+                    [
+                        "| Severity | Template ID | Matched URL | References |",
+                        "| --- | --- | --- | --- |",
+                    ]
+                )
+                for item in nuclei_rows:
+                    lines.append(
+                        "| "
+                        + " | ".join(
+                            _cell(value)
+                            for value in (
+                                str(item.get("severity") or "informational").upper(),
+                                item.get("template_id") or "—",
+                                item.get("matched_url") or "—",
+                                ", ".join(map(str, item.get("references") or ())) or "—",
+                            )
+                        )
+                        + " |"
+                    )
+            else:
+                status = nuclei_meta.get("status", "no_data")
+                errs = "; ".join(nuclei_meta.get("errors", []))
+                lines.append(
+                    f"nuclei status: **{_cell(status)}**"
+                    + (f" — {_reason(errs)}" if errs else "")
+                    + "."
+                )
+        searchsploit_rows = vuln_tools.get("searchsploit") or []
+        if "searchsploit" in tools_meta or searchsploit_rows:
+            lines.extend(
+                [
+                    "",
+                    "### Potentially Relevant Exploits (searchsploit)",
+                    "",
+                    "Note: Local Exploit-DB lookup only; a version match is not proof of exploitability.",
+                    "",
+                ]
+            )
+            ss_meta = (
+                tools_meta.get("searchsploit")
+                if isinstance(tools_meta.get("searchsploit"), dict)
+                else {}
+            )
+            if searchsploit_rows:
+                lines.extend(
+                    [
+                        "| EDB-ID | Title | Product / Version | Asset | References |",
+                        "| --- | --- | --- | --- | --- |",
+                    ]
+                )
+                for item in searchsploit_rows:
+                    pv = " ".join(
+                        part
+                        for part in (item.get("product") or "", item.get("version") or "")
+                        if part
+                    )
+                    lines.append(
+                        "| "
+                        + " | ".join(
+                            _cell(value)
+                            for value in (
+                                item.get("edb_id") or "—",
+                                item.get("title") or "—",
+                                pv or "—",
+                                item.get("affected_asset") or "—",
+                                ", ".join(map(str, item.get("references") or ())) or "—",
+                            )
+                        )
+                        + " |"
+                    )
+            else:
+                status = ss_meta.get("status", "no_data")
+                errs = "; ".join(ss_meta.get("errors", []))
+                lines.append(
+                    f"searchsploit status: **{_cell(status)}**"
+                    + (f" — {_reason(errs)}" if errs else "")
+                    + "."
+                )
+        nmap_vuln_rows = vuln_tools.get("nmap_vuln") or []
+        if "nmap_vuln" in tools_meta or nmap_vuln_rows:
+            lines.extend(["", "### Nmap NSE Vulnerability Checks (nmap --script vuln)", ""])
+            nv_meta = (
+                tools_meta.get("nmap_vuln")
+                if isinstance(tools_meta.get("nmap_vuln"), dict)
+                else {}
+            )
+            if nmap_vuln_rows:
+                lines.extend(
+                    [
+                        "| Host | Port | Script ID | State | CVEs | Output |",
+                        "| --- | --- | --- | --- | --- | --- |",
+                    ]
+                )
+                for item in nmap_vuln_rows:
+                    port_label = (
+                        f"{item.get('port')}/{item.get('protocol')}"
+                        if item.get("port") is not None
+                        else "host"
+                    )
+                    lines.append(
+                        "| "
+                        + " | ".join(
+                            _cell(value)
+                            for value in (
+                                item.get("address") or "—",
+                                port_label,
+                                item.get("script_id") or "—",
+                                item.get("state") or "—",
+                                ", ".join(map(str, item.get("cves") or ())) or "—",
+                                str(item.get("output") or "")[:160] or "—",
+                            )
+                        )
+                        + " |"
+                    )
+            else:
+                status = nv_meta.get("status", "no_data")
+                errs = "; ".join(nv_meta.get("errors", []))
+                lines.append(
+                    f"nmap_vuln status: **{_cell(status)}**"
+                    + (f" — {_reason(errs)}" if errs else "")
+                    + "."
+                )
+        out_of_scope_targets = vuln_tools.get("out_of_scope_targets") or []
+        if out_of_scope_targets:
+            lines.extend(["", "Out-of-scope vulnerability targets excluded from findings:"])
+            lines.extend(f"- `{_cell(item)}`" for item in out_of_scope_targets)
     lines.extend(["", "## 11. Module Execution", ""])
     if scan.module_results:
         lines.extend(

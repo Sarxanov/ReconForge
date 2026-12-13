@@ -10,6 +10,7 @@ import logging
 import math
 import sqlite3
 import sys
+from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import ClassVar
@@ -19,6 +20,13 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
+
+try:
+    from rich import box
+    from rich.live import Live
+except ImportError:  # pragma: no cover - fallback when rich extras are absent
+    box = None  # type: ignore[assignment]
+    Live = None  # type: ignore[assignment]
 
 from . import __version__
 from .config import Config
@@ -39,6 +47,7 @@ from .core.scope import ScopeManager, normalize_target
 from .http_inspector import HttpInspectionError, HttpInspectionResult, inspect_http_url
 from .integrations.nmap import NmapError
 from .integrations.tool_adapter import (
+    HttpxToolAdapter,
     ToolAdapter,
     ToolAdapterError,
     format_tool_status_table,
@@ -46,13 +55,34 @@ from .integrations.tool_adapter import (
 from .modules.analysis.comparison import compare_scans
 from .modules.osint.module import OSINTModule
 from .modules.security.checks import attach_http_evidence
+from .modules.vuln.tools import (
+    NucleiAdapter,
+    SearchsploitAdapter,
+    extract_product_versions,
+    extract_recorded_ports,
+    run_vuln_tools,
+)
 from .modules.web.dns import resolve_authorized_target
 from .modules.web.tls import inspect_tls
+from .modules.web.tools import FfufAdapter, HttpxAdapter, KatanaAdapter, run_web_tools
 from .reporter import generate_report, write_report
 from .reporting.exports import generate_csv, generate_sarif
 from .reporting.html import generate_html_report
 from .reporting.json_report import generate_json_report
 from .storage.database import Database
+from .theme import (
+    BANNER_SUBTITLE,
+    BANNER_TITLE,
+    SEVERITY_ORDER,
+    TERMINAL_ACCENT,
+    TERMINAL_HEADER_STYLE,
+    format_status_label,
+    is_ascii_fallback,
+    severity_color,
+    severity_label,
+    severity_rank,
+    status_color,
+)
 
 
 def _add_maintenance_commands(
@@ -188,6 +218,55 @@ def _add_assessment_arguments(parser: argparse.ArgumentParser) -> None:
             help=module.metadata.description,
         )
     parser.add_argument(
+        "--httpx",
+        "-httpx",
+        action="store_true",
+        help="Run ProjectDiscovery httpx (-json) fingerprinting on scoped web targets.",
+    )
+    parser.add_argument(
+        "--katana",
+        "-katana",
+        action="store_true",
+        help="Run katana (-jsonl) crawling on scoped web targets.",
+    )
+    parser.add_argument(
+        "--ffuf",
+        "-ffuf",
+        action="store_true",
+        help="Run ffuf (-of json) content discovery on scoped web targets.",
+    )
+    parser.add_argument(
+        "--nuclei",
+        "-nuclei",
+        action="store_true",
+        help="Run ProjectDiscovery nuclei (-jsonl) with safe config defaults.",
+    )
+    parser.add_argument(
+        "--searchsploit",
+        "-searchsploit",
+        action="store_true",
+        help="Run local offline Exploit-DB lookup (searchsploit --json) on observed product/version pairs.",
+    )
+    parser.add_argument(
+        "--nmap-vuln",
+        "-nmap-vuln",
+        "--nse-vuln",
+        dest="nmap_vuln",
+        action="store_true",
+        help="Run Nmap --script vuln on open ports already recorded in a saved assessment.",
+    )
+    parser.add_argument(
+        "--url",
+        action="append",
+        default=[],
+        help="Explicit in-scope HTTP(S) URL target (repeatable).",
+    )
+    parser.add_argument(
+        "--from-assessment",
+        metavar="SCAN_ID",
+        help="Reuse in-scope hosts and endpoints from a saved assessment.",
+    )
+    parser.add_argument(
         "target",
         nargs="?",
         help="One IPv4/IPv6 address or hostname, or an HTTP(S) URL for web/TLS.",
@@ -267,6 +346,44 @@ def _run_maintenance_info(args, config, emit) -> int:
             active=True,
             executable="nmap",
             version_args=("--version",),
+            config_path=config.path,
+        ),
+        HttpxToolAdapter(
+            install_hint=HttpxAdapter.install_hint,
+            scope=config.scope,
+            active=True,
+            config_path=config.path,
+        ),
+        ToolAdapter(
+            "katana",
+            install_hint=KatanaAdapter.install_hint,
+            scope=config.scope,
+            active=True,
+            version_args=("-version",),
+            config_path=config.path,
+        ),
+        ToolAdapter(
+            "ffuf",
+            install_hint=FfufAdapter.install_hint,
+            scope=config.scope,
+            active=True,
+            version_args=("-V",),
+            config_path=config.path,
+        ),
+        ToolAdapter(
+            "nuclei",
+            install_hint=NucleiAdapter.install_hint,
+            scope=config.scope,
+            active=True,
+            version_args=("-version",),
+            config_path=config.path,
+        ),
+        ToolAdapter(
+            "searchsploit",
+            install_hint=SearchsploitAdapter.install_hint,
+            scope=config.scope,
+            active=False,
+            version_args=("-h",),
             config_path=config.path,
         ),
     )
@@ -669,7 +786,16 @@ def _run_assessment(args: argparse.Namespace) -> int:
             args.verbose,
         )
     selected = _select_modules(args)
-    if not args.target:
+    web_steps = _select_web_steps(args)
+    vuln_steps = _select_vuln_steps(args)
+    explicit_urls = [
+        item.strip()
+        for item in (getattr(args, "url", None) or ())
+        if isinstance(item, str) and item.strip()
+    ]
+    from_assessment = getattr(args, "from_assessment", None)
+
+    if not args.target and not explicit_urls and not from_assessment:
         if not selected:
             print(
                 "Choose one or more module flags and a single positional target; use "
@@ -678,25 +804,96 @@ def _run_assessment(args: argparse.Namespace) -> int:
             return 0
         print("Error: a positional target is required for the selected module(s).", file=sys.stderr)
         return 2
+
+    explicit_endpoints: list[str] = []
+    source_assessment_id = ""
+    source_scan: ScanResult | None = None
+    recorded_ports: dict[str, list[tuple[str, int]]] | None = None
+    product_versions: list[dict[str, str]] | None = None
     try:
-        if "/" in args.target and "://" not in args.target:
-            raise ScopeError(
-                "Target must be one IPv4/IPv6 address or hostname, not a CIDR"
+        output_directory, database_path = _assessment_paths(args)
+        if from_assessment:
+            db = Database(database_path)
+            source_scan = db.get_scan(from_assessment)
+            scope, saved_target, saved_endpoints = _load_from_assessment(
+                db, from_assessment, saved=source_scan
             )
-        identity = normalize_target(args.target)
-        if identity.is_url:
+            source_assessment_id = from_assessment
+            if args.target:
+                if "/" in args.target and "://" not in args.target:
+                    raise ScopeError(
+                        "Target must be one IPv4/IPv6 address or hostname, not a CIDR"
+                    )
+                identity = normalize_target(args.target)
+                if identity.is_url:
+                    if any(module in selected for module in ("scan", "dns")):
+                        raise ScopeError(
+                            "HTTP(S) URLs can only be used with the web and TLS modules"
+                        )
+                    scope.validate_url(identity.canonical)
+                    target = identity.original.strip()
+                    explicit_endpoints = [target]
+                else:
+                    target = scope.validate_target(identity.canonical, resolve=False)
+                    explicit_endpoints = [
+                        ep
+                        for ep in saved_endpoints
+                        if (urlsplit(ep).hostname or "").casefold().rstrip(".")
+                        == target.casefold().rstrip(".")
+                    ] or _default_web_endpoints_for_host(target)
+            else:
+                target = saved_target
+                identity = normalize_target(target)
+                if identity.is_url and any(module in selected for module in ("scan", "dns")):
+                    raise ScopeError(
+                        "HTTP(S) URLs can only be used with the web and TLS modules"
+                    )
+                explicit_endpoints = saved_endpoints
+            if explicit_urls:
+                explicit_endpoints = [
+                    scope.validate_url(url) for url in explicit_urls
+                ]
+            recorded_ports = extract_recorded_ports(
+                source_scan,
+                scope=scope,
+                filter_target=target if args.target else "",
+            )
+            product_versions = extract_product_versions(source_scan, scope=scope)
+        elif args.target:
+            if "/" in args.target and "://" not in args.target:
+                raise ScopeError(
+                    "Target must be one IPv4/IPv6 address or hostname, not a CIDR"
+                )
+            identity = normalize_target(args.target)
+            if identity.is_url:
+                if any(module in selected for module in ("scan", "dns")):
+                    raise ScopeError(
+                        "HTTP(S) URLs can only be used with the web and TLS modules"
+                    )
+                scope = ScopeManager([args.target])
+                scope.validate_url(identity.canonical)
+                target = identity.original.strip()
+                explicit_endpoints = [target]
+            else:
+                scope = ScopeManager([identity.canonical])
+                target = scope.validate_target(identity.canonical, resolve=False)
+            if explicit_urls:
+                validated_urls = [scope.validate_url(url) for url in explicit_urls]
+                explicit_endpoints = list(
+                    dict.fromkeys([*explicit_endpoints, *validated_urls])
+                )
+        else:
             if any(module in selected for module in ("scan", "dns")):
                 raise ScopeError(
                     "HTTP(S) URLs can only be used with the web and TLS modules"
                 )
-            scope = ScopeManager([args.target])
-            scope.validate_url(identity.canonical)
-            target = identity.original.strip()
-        else:
-            scope = ScopeManager([identity.canonical])
-            target = scope.validate_target(identity.canonical, resolve=False)
-    except ScopeError as exc:
+            scope = ScopeManager(explicit_urls)
+            explicit_endpoints = [scope.validate_url(url) for url in explicit_urls]
+            target = explicit_endpoints[0]
+            identity = normalize_target(target)
+    except (ScopeError, KeyError, ConfigurationError, sqlite3.Error, ValueError) as exc:
         return _handle_exception(exc, args.verbose)
+
     if not selected:
         print(
             "Choose one or more module flags and a single positional target; use "
@@ -709,6 +906,31 @@ def _run_assessment(args: argparse.Namespace) -> int:
                 ValueError("Nmap dry-run requires explicit --authorized confirmation"),
                 args.verbose,
             )
+        tool_steps = [
+            step for step in web_steps if step in {"httpx", "katana", "ffuf"}
+        ]
+        if "web" in selected and tool_steps and not args.authorized:
+            return _handle_exception(
+                ValueError(
+                    "Active web tools require explicit --authorized confirmation"
+                ),
+                args.verbose,
+            )
+        active_vuln_steps = [
+            step for step in vuln_steps if step in {"nuclei", "nmap_vuln"}
+        ]
+        if "vuln" in selected and active_vuln_steps and not args.authorized:
+            return _handle_exception(
+                ValueError(
+                    "Active vulnerability tools require explicit --authorized confirmation"
+                ),
+                args.verbose,
+            )
+        vuln_tool_steps = [
+            step
+            for step in vuln_steps
+            if step in {"nuclei", "searchsploit", "nmap_vuln"}
+        ]
         print("Dry run: no assessment modules will execute.")
         if "scan" in selected:
             options = ["-sV", "--version-light", "-T3", "-oX", "-", "--"]
@@ -736,11 +958,58 @@ def _run_assessment(args: argparse.Namespace) -> int:
                     confirmed=True,
                     timeout=args.timeout,
                 )
+            elif module == "web":
+                if "inspect" in web_steps:
+                    print("web: in-process HTTP inspection; no subprocess argv is configured.")
+                if tool_steps:
+                    dry_targets = (
+                        explicit_endpoints
+                        if explicit_endpoints
+                        else ([target] if identity.is_url else _default_web_endpoints_for_host(target))
+                    )
+                    tool_results = run_web_tools(
+                        dry_targets,
+                        scope,
+                        steps=tool_steps,
+                        authorized=args.authorized,
+                        dry_run=True,
+                        config_path=args.config,
+                        timeout=args.timeout,
+                    )
+                    for item in tool_results:
+                        if item.status == "skipped" and item.errors != [
+                            "dry-run requested; command not executed"
+                        ]:
+                            print(f"{item.tool}: skipped ({'; '.join(item.errors)})")
+            elif module == "vuln":
+                if "cpe" in vuln_steps:
+                    print("vuln: in-process CPE intelligence; no subprocess argv is configured.")
+                if vuln_tool_steps:
+                    dry_targets = (
+                        explicit_endpoints
+                        if explicit_endpoints
+                        else ([target] if identity.is_url else [target])
+                    )
+                    vuln_results = run_vuln_tools(
+                        dry_targets,
+                        scope,
+                        steps=vuln_tool_steps,
+                        product_versions=product_versions or (),
+                        recorded_ports=recorded_ports,
+                        authorized=args.authorized,
+                        dry_run=True,
+                        config_path=args.config,
+                        timeout=args.timeout,
+                    )
+                    for item in vuln_results:
+                        if item.status in {"skipped", "not_applicable", "failed"} and item.errors != [
+                            "dry-run requested; command not executed"
+                        ]:
+                            print(f"{item.tool}: {item.status} ({'; '.join(item.errors)})")
             elif module != "scan":
                 print(f"{module}: in-process module; no subprocess argv is configured.")
         return 0
     try:
-        output_directory, database_path = _assessment_paths(args)
         dependency_approver = None
         if getattr(args, "approve_dependencies", False):
             dependency_approver = lambda _request: ApprovalResponse(
@@ -763,6 +1032,62 @@ def _run_assessment(args: argparse.Namespace) -> int:
                     in {"y", "yes"}
                 )
                 return ApprovalResponse(approved, "interactive")
+        quiet = bool(getattr(args, "quiet", False))
+        ascii_progress = is_ascii_fallback(
+            no_color=args.no_color,
+            is_tty=bool(sys.stderr.isatty()),
+            stream=sys.stderr,
+        )
+        progress_console = Console(
+            file=sys.stderr,
+            no_color=args.no_color,
+            force_terminal=bool(sys.stderr.isatty()) and not args.no_color,
+            markup=False,
+            highlight=False,
+        )
+        tracker = LiveModuleTracker(selected, ascii_only=ascii_progress)
+
+        banner = render_banner(
+            target=target,
+            modules=selected,
+            no_color=args.no_color,
+            is_tty=bool(sys.stdout.isatty()),
+            quiet=quiet,
+        )
+        stdout_console = _make_console(sys.stdout, no_color=args.no_color)
+        if banner is not None:
+            stdout_console.print(banner)
+
+        live_ctx = None
+        if not quiet and sys.stderr.isatty() and Live is not None:
+            live_ctx = Live(
+                tracker.render_table(),
+                console=progress_console,
+                refresh_per_second=8,
+                transient=False,
+            )
+
+        def on_progress(event: str, module_name: str, info: dict) -> None:
+            tracker.update(event, module_name, info)
+            if live_ctx is not None:
+                live_ctx.update(tracker.render_table())
+            elif not quiet and event == "finish" and module_name:
+                status_val = str(info.get("status") or "completed")
+                reason = str(info.get("error") or "")
+                badge = format_status_label(
+                    status_val,
+                    reason=reason,
+                    ascii_only=ascii_progress,
+                )
+                dur = format_duration_ms(info.get("duration_ms"))
+                obs_cnt = int(info.get("observation_count") or 0)
+                progress_console.print(
+                    Text(
+                        f"  {module_name:<16} {badge} ({dur}, {obs_cnt} obs)",
+                        style=status_color(status_val),
+                    )
+                )
+
         orchestrator = AssessmentOrchestrator(
             Database(database_path),
             output_directory,
@@ -772,43 +1097,202 @@ def _run_assessment(args: argparse.Namespace) -> int:
             ),
             timeout=args.timeout if args.timeout is not None else 3600.0,
             dependency_approver=dependency_approver,
+            progress_callback=on_progress,
         )
-        if not getattr(args, "quiet", False) and sys.stderr.isatty():
-            progress_console = Console(
-                file=sys.stderr,
-                no_color=args.no_color,
-                markup=False,
-                highlight=False,
-            )
-            with progress_console.status(
-                "Running scoped assessment...", spinner="dots"
-            ):
-                result = orchestrator.run(target, selected, scope=scope)
+        run_kwargs = {"scope": scope}
+        if args.authorized:
+            run_kwargs["authorized"] = True
+        if web_steps and web_steps != ("inspect",):
+            run_kwargs["web_steps"] = web_steps
+        if vuln_steps and vuln_steps != ("cpe",):
+            run_kwargs["vuln_steps"] = vuln_steps
+        if explicit_endpoints:
+            run_kwargs["explicit_endpoints"] = explicit_endpoints
+        if source_assessment_id:
+            run_kwargs["source_assessment_id"] = source_assessment_id
+        if source_scan is not None:
+            run_kwargs["source_scan"] = source_scan
+        if recorded_ports is not None:
+            run_kwargs["recorded_ports"] = recorded_ports
+        if product_versions is not None:
+            run_kwargs["product_versions"] = product_versions
+        if args.config:
+            run_kwargs["config_path"] = args.config
+        if live_ctx is not None:
+            with live_ctx:
+                result = orchestrator.run(target, selected, **run_kwargs)
         else:
-            result = orchestrator.run(target, selected, scope=scope)
+            result = orchestrator.run(target, selected, **run_kwargs)
     except (OSError, sqlite3.Error, ValueError, ScopeError) as exc:
         return _handle_exception(exc, args.verbose)
-    _display_assessment(result, target, no_color=args.no_color)
+    _display_assessment(
+        result,
+        target,
+        no_color=args.no_color,
+        quiet=bool(getattr(args, "quiet", False)),
+        show_banner=False,
+    )
     return 0 if result.status == "completed" else 1
 
 
-def _display_assessment(scan: ScanResult, target: str, *, no_color: bool) -> None:
-    console = Console(
-        file=sys.stdout,
+def _box_kwarg(ascii_only: bool) -> dict:
+    if box is None:
+        return {}
+    return {"box": box.ASCII if ascii_only else box.ROUNDED}
+
+
+def _make_console(stream, *, no_color: bool) -> Console:
+    is_tty = bool(getattr(stream, "isatty", lambda: False)())
+    return Console(
+        file=stream,
         no_color=no_color,
-        force_terminal=bool(sys.stdout.isatty()),
+        force_terminal=is_tty and not no_color,
         markup=False,
         highlight=False,
     )
-    console.print(
-        Panel(
-            Text(f"RECONFORGE {__version__}\nAuthorized reconnaissance and assessment", style="bold white"),
-            border_style="magenta",
-            title="ReconForge",
-        )
+
+
+def render_banner(
+    target: str = "",
+    *,
+    modules: Sequence[str] = (),
+    version: str = __version__,
+    no_color: bool = False,
+    is_tty: bool | None = None,
+    quiet: bool = False,
+) -> Panel | None:
+    """Build the compact ReconForge banner, returning None when -q/--quiet is active."""
+    if quiet:
+        return None
+    ascii_only = is_ascii_fallback(no_color=no_color, is_tty=is_tty)
+    sep = "|" if ascii_only else "·"
+    headline = Text(f"{BANNER_TITLE} v{version}", style="bold white")
+    details = [BANNER_SUBTITLE]
+    if target:
+        details.append(f"target: {_safe_display_target(target)}")
+    if modules:
+        details.append(f"modules: {', '.join(modules)}")
+    body = Text(f"{headline}\n{f' {sep} '.join(details)}")
+    return Panel(
+        body,
+        title=BANNER_TITLE,
+        border_style=TERMINAL_ACCENT,
+        padding=(0, 1),
+        **_box_kwarg(ascii_only),
     )
-    overview = Table(title="Assessment", show_header=True, header_style="cyan")
-    overview.add_column("Field", style="cyan")
+
+
+class LiveModuleTracker:
+    """Thread-safe container tracking live per-module progress rows."""
+
+    def __init__(self, modules: Sequence[str] = (), *, ascii_only: bool = False) -> None:
+        self.ascii_only = ascii_only
+        self.order: list[str] = list(dict.fromkeys(modules))
+        self.rows: dict[str, dict[str, object]] = {
+            name: {
+                "status": "pending",
+                "duration_ms": None,
+                "observations": 0,
+                "reason": "",
+            }
+            for name in self.order
+        }
+
+    def update(self, event: str, module_name: str, info: dict) -> None:
+        if event == "plan":
+            for mod in info.get("modules") or ():
+                if mod not in self.rows:
+                    self.order.append(mod)
+                    self.rows[mod] = {
+                        "status": "pending",
+                        "duration_ms": None,
+                        "observations": 0,
+                        "reason": "",
+                    }
+            return
+        if not module_name:
+            return
+        row = self.rows.setdefault(
+            module_name,
+            {
+                "status": "pending",
+                "duration_ms": None,
+                "observations": 0,
+                "reason": "",
+            },
+        )
+        if module_name not in self.order:
+            self.order.append(module_name)
+        if event == "start":
+            row["status"] = "running"
+        elif event == "finish":
+            row["status"] = str(info.get("status") or "completed")
+            row["duration_ms"] = info.get("duration_ms")
+            row["observations"] = int(info.get("observation_count") or 0)
+            row["reason"] = str(info.get("error") or "")
+
+    def render_table(self) -> Table:
+        table = Table(
+            title="Live module progress",
+            header_style=TERMINAL_HEADER_STYLE,
+            **_box_kwarg(self.ascii_only),
+        )
+        table.add_column("Module")
+        table.add_column("Status", overflow="fold")
+        table.add_column("Duration", justify="right")
+        table.add_column("Observations", justify="right")
+        for mod in self.order:
+            row = self.rows[mod]
+            status_val = str(row["status"])
+            reason = str(row["reason"] or "")
+            badge = format_status_label(
+                status_val,
+                reason=reason,
+                ascii_only=self.ascii_only,
+            )
+            dur = (
+                format_duration_ms(row["duration_ms"])
+                if row["duration_ms"] is not None
+                else ("..." if status_val == "running" else "—")
+            )
+            table.add_row(
+                mod,
+                Text(badge, style=status_color(status_val)),
+                dur,
+                str(row["observations"]),
+            )
+        return table
+
+
+def _display_assessment(
+    scan: ScanResult,
+    target: str,
+    *,
+    no_color: bool,
+    quiet: bool = False,
+    show_banner: bool = True,
+) -> None:
+    console = _make_console(sys.stdout, no_color=no_color)
+    ascii_only = is_ascii_fallback(no_color=no_color, stream=sys.stdout)
+    box_kwargs = _box_kwarg(ascii_only)
+
+    if show_banner and not quiet:
+        banner = render_banner(
+            target=target,
+            no_color=no_color,
+            is_tty=bool(getattr(sys.stdout, "isatty", lambda: False)()),
+            quiet=quiet,
+        )
+        if banner is not None:
+            console.print(banner)
+
+    overview = Table(
+        title="Assessment",
+        show_header=True,
+        header_style=TERMINAL_HEADER_STYLE,
+        **box_kwargs,
+    )
+    overview.add_column("Field", style=TERMINAL_HEADER_STYLE)
     overview.add_column("Value", overflow="fold")
     for label, value in (
         ("Target", _safe_display_target(target)),
@@ -817,49 +1301,64 @@ def _display_assessment(scan: ScanResult, target: str, *, no_color: bool) -> Non
         ("Started", scan.start_time or "not recorded"),
         ("Completed", scan.end_time or "not recorded"),
         ("Total duration", format_duration_ms(scan.metadata.get("duration_ms"))),
-        ("Status", scan.status),
+        ("Status", format_status_label(scan.status, ascii_only=ascii_only)),
     ):
         overview.add_row(label, value)
     console.print(overview)
 
-    modules = Table(title="Module execution", header_style="cyan")
+    modules = Table(
+        title="Module execution",
+        header_style=TERMINAL_HEADER_STYLE,
+        **box_kwargs,
+    )
     modules.add_column("Module")
-    modules.add_column("Status")
+    modules.add_column("Status", overflow="fold")
     modules.add_column("Coverage", overflow="fold")
     modules.add_column("Module duration", justify="right")
     modules.add_column("Observations", justify="right")
     modules.add_column("Error", overflow="fold")
     errors = operational_errors(scan)
-    colors = {
-        "completed": "green",
-        "partial": "yellow",
-        "failed": "red",
-        "skipped": "dim",
-        "not_applicable": "dim",
-        "unavailable": "dim",
-    }
     for item in scan.module_results:
+        err_text = module_error_text(item, errors)
+        reason = err_text or (
+            item.error
+            if item.status in {"skipped", "failed", "not_applicable", "unavailable", "denied"}
+            else ""
+        )
+        badge = format_status_label(
+            item.status,
+            reason=reason,
+            ascii_only=ascii_only,
+        )
         modules.add_row(
             item.module,
-            Text(item.status, style=colors.get(item.status, "white")),
+            Text(badge, style=status_color(item.status)),
             module_status_description(item.status),
             format_duration_ms(item.summary.get("duration_ms")),
             str(item.summary.get("observation_count", 0)),
-            module_error_text(item, errors),
+            err_text,
         )
     console.print(modules)
 
-    hosts = Table(title="Discovered hosts", header_style="cyan")
+    hosts = Table(
+        title="Discovered hosts",
+        header_style=TERMINAL_HEADER_STYLE,
+        **box_kwargs,
+    )
     hosts.add_column("Address")
     hosts.add_column("State")
     hosts.add_column("Hostnames", overflow="fold")
     hosts_by_address = {host.address: host for host in scan.hosts}
     for host in hosts_by_address.values():
-        hosts.add_row(host.address, host.state, ", ".join(host.hostnames) or "—")
+        hosts.add_row(host.address, host.state, ", ".join(host.hostnames) or "-")
     if hosts.row_count:
         console.print(hosts)
 
-    ports = Table(title="Discovered open services", header_style="cyan")
+    ports = Table(
+        title="Discovered open services",
+        header_style=TERMINAL_HEADER_STYLE,
+        **box_kwargs,
+    )
     ports.add_column("Host")
     ports.add_column("Port", justify="right")
     ports.add_column("Protocol")
@@ -888,7 +1387,7 @@ def _display_assessment(scan: ScanResult, target: str, *, no_color: bool) -> Non
 
     if scan.observations:
         evidence_ids = {item.id for item in scan.evidence}
-        console.print(Text("Evidence and provenance", style="bold cyan"))
+        console.print(Text("Evidence and provenance", style=f"bold {TERMINAL_HEADER_STYLE}"))
         for observation in scan.observations[:500]:
             references = ", ".join(
                 identifier
@@ -917,7 +1416,11 @@ def _display_assessment(scan: ScanResult, target: str, *, no_color: bool) -> Non
                 + str(comparison.get("reason") or "no comparable assessment")
             )
         else:
-            history = Table(title="Historical network comparison", header_style="cyan")
+            history = Table(
+                title="Historical network comparison",
+                header_style=TERMINAL_HEADER_STYLE,
+                **box_kwargs,
+            )
             history.add_column("Observation")
             history.add_column("Count", justify="right")
             for label, key, fallback in (
@@ -936,54 +1439,332 @@ def _display_assessment(scan: ScanResult, target: str, *, no_color: bool) -> Non
     if not web_items and isinstance(scan.metadata.get("http"), dict):
         web_items = [scan.metadata["http"]]
     if web_items:
-        web = Table(title="Web endpoints", header_style="cyan")
+        web = Table(
+            title="Web endpoints",
+            header_style=TERMINAL_HEADER_STYLE,
+            **box_kwargs,
+        )
         web.add_column("Endpoint", overflow="fold")
         web.add_column("HTTP status")
         web.add_column("Result", overflow="fold")
         for item in web_items:
             web.add_row(
                 str(item.get("url", "")),
-                str(item.get("status_code") or "—"),
+                str(item.get("status_code") or "-"),
                 str(item.get("error") or "inspected"),
             )
         console.print(web)
 
+    web_tools = scan.metadata.get("web_tools")
+    if isinstance(web_tools, dict):
+        httpx_rows = web_tools.get("httpx") or []
+        if httpx_rows:
+            httpx_table = Table(
+                title="Web fingerprinting (httpx)",
+                header_style=TERMINAL_HEADER_STYLE,
+                **box_kwargs,
+            )
+            httpx_table.add_column("URL", overflow="fold")
+            httpx_table.add_column("Status", justify="right")
+            httpx_table.add_column("Title", overflow="fold")
+            httpx_table.add_column("Server", overflow="fold")
+            httpx_table.add_column("Technologies", overflow="fold")
+            for item in httpx_rows:
+                httpx_table.add_row(
+                    str(item.get("url") or ""),
+                    str(item.get("status_code") or "-"),
+                    str(item.get("title") or "-"),
+                    str(item.get("server") or "-"),
+                    ", ".join(map(str, item.get("technologies") or ())) or "-",
+                )
+            console.print(httpx_table)
+        katana_rows = web_tools.get("katana") or []
+        if katana_rows:
+            katana_table = Table(
+                title="Web crawling (katana)",
+                header_style=TERMINAL_HEADER_STYLE,
+                **box_kwargs,
+            )
+            katana_table.add_column("Method")
+            katana_table.add_column("URL", overflow="fold")
+            katana_table.add_column("Status", justify="right")
+            katana_table.add_column("Source URL", overflow="fold")
+            for item in katana_rows:
+                katana_table.add_row(
+                    str(item.get("method") or "GET"),
+                    str(item.get("url") or ""),
+                    str(item.get("status_code") or "-"),
+                    str(item.get("source_url") or "-"),
+                )
+            console.print(katana_table)
+        ffuf_rows = web_tools.get("ffuf") or []
+        if ffuf_rows:
+            ffuf_table = Table(
+                title="Content discovery (ffuf)",
+                header_style=TERMINAL_HEADER_STYLE,
+                **box_kwargs,
+            )
+            ffuf_table.add_column("URL", overflow="fold")
+            ffuf_table.add_column("Input")
+            ffuf_table.add_column("Status", justify="right")
+            ffuf_table.add_column("Length", justify="right")
+            ffuf_table.add_column("Redirect", overflow="fold")
+            for item in ffuf_rows:
+                ffuf_table.add_row(
+                    str(item.get("url") or ""),
+                    str(item.get("input") or "-"),
+                    str(item.get("status_code") or "-"),
+                    str(item.get("length") if item.get("length") is not None else "-"),
+                    str(item.get("redirect_location") or "-"),
+                )
+            console.print(ffuf_table)
+        out_of_scope = web_tools.get("out_of_scope_urls") or []
+        if out_of_scope:
+            console.print(
+                f"Excluded out-of-scope web URLs: {len(out_of_scope)}"
+            )
+
     if scan.findings:
-        findings = Table(title="Evidence-backed findings", header_style="cyan")
+        findings = Table(
+            title="Evidence-backed findings",
+            header_style=TERMINAL_HEADER_STYLE,
+            **box_kwargs,
+        )
         findings.add_column("Severity")
-        findings.add_column("Finding")
+        findings.add_column("Finding", overflow="fold")
+        findings.add_column("Category")
         findings.add_column("Asset", overflow="fold")
-        for finding in scan.findings:
-            style = {
-                Severity.CRITICAL: "bold red",
-                Severity.HIGH: "red",
-                Severity.MEDIUM: "yellow",
-                Severity.LOW: "cyan",
-                Severity.INFORMATIONAL: "dim",
-            }[finding.severity]
+        findings.add_column("Evidence", overflow="fold")
+        sorted_findings = sorted(
+            scan.findings,
+            key=lambda item: (severity_rank(item.severity.value), item.title),
+        )
+        for finding in sorted_findings:
+            sev_key = finding.severity.value
             findings.add_row(
-                Text(finding.severity.value.upper(), style=style),
+                Text(severity_label(sev_key), style=severity_color(sev_key)),
                 finding.title,
-                finding.affected_asset,
+                finding.category or "-",
+                finding.affected_asset or "-",
+                (finding.evidence[:120] + "...")
+                if len(finding.evidence) > 120
+                else (finding.evidence or "-"),
             )
         console.print(findings)
+    vuln_tools = scan.metadata.get("vuln_tools")
+    if isinstance(vuln_tools, dict):
+        ss_rows = vuln_tools.get("searchsploit") or []
+        if ss_rows:
+            ss_table = Table(
+                title="Potentially relevant exploits (searchsploit — version match is not proof of exploitability)",
+                header_style=TERMINAL_HEADER_STYLE,
+                **box_kwargs,
+            )
+            ss_table.add_column("EDB-ID")
+            ss_table.add_column("Title", overflow="fold")
+            ss_table.add_column("Product / Version")
+            ss_table.add_column("Asset", overflow="fold")
+            for item in ss_rows:
+                pv = " ".join(
+                    part
+                    for part in (str(item.get("product") or ""), str(item.get("version") or ""))
+                    if part
+                )
+                ss_table.add_row(
+                    str(item.get("edb_id") or "-"),
+                    str(item.get("title") or "-"),
+                    pv or "-",
+                    str(item.get("affected_asset") or "-"),
+                )
+            console.print(ss_table)
+
+    severity_counts = {
+        sev: sum(finding.severity.value == sev for finding in scan.findings)
+        for sev in SEVERITY_ORDER
+    }
+    sev_summary = " | ".join(
+        f"{severity_label(sev)}: {severity_counts[sev]}"
+        for sev in SEVERITY_ORDER
+    )
+    asset_count = len({item.id for item in scan.assets})
+    summary_lines = [
+        (
+            f"Overall: {format_status_label(scan.status, ascii_only=ascii_only)} | "
+            f"{asset_count} asset(s) | {len(unique_services)} open port(s) | "
+            f"{len(scan.findings)} finding(s) | {len(errors)} operational error(s) | "
+            f"duration: {format_duration_ms(scan.metadata.get('duration_ms'))}"
+        ),
+        f"Severity breakdown: {sev_summary}",
+    ]
+    if scan.report_metadata:
+        summary_lines.extend(
+            f"{report.format}: {report.path}" for report in scan.report_metadata
+        )
     console.print(
-        Text(
-            f"Overall: {scan.status} · {len({item.id for item in scan.assets})} asset(s) · "
-            f"{len(unique_services)} open port(s) · "
-            f"{len(errors)} operational error(s)",
-            style=colors.get(scan.status, "white"),
+        Panel(
+            Text("\n".join(summary_lines), style=status_color(scan.status)),
+            title=f"Summary ({format_status_label(scan.status, ascii_only=ascii_only)})",
+            border_style=status_color(scan.status),
+            padding=(0, 1),
+            **box_kwargs,
         )
     )
-    for report in scan.report_metadata:
-        console.print(f"{report.format}: {report.path}")
 
 
 def _select_modules(args: argparse.Namespace) -> list[str]:
     modules = built_in_registry().aliases()
     if args.A:
         return list(modules)
-    return [module for module in modules if getattr(args, module)]
+    has_web_tool = any(
+        getattr(args, tool, False) for tool in ("httpx", "katana", "ffuf")
+    )
+    has_vuln_tool = any(
+        getattr(args, tool, False)
+        for tool in ("nuclei", "searchsploit", "nmap_vuln")
+    )
+    return [
+        module
+        for module in modules
+        if getattr(args, module)
+        or (module == "web" and has_web_tool)
+        or (module == "vuln" and has_vuln_tool)
+    ]
+
+
+def _select_web_steps(args: argparse.Namespace) -> tuple[str, ...]:
+    steps: list[str] = []
+    if getattr(args, "A", False) or getattr(args, "web", False):
+        steps.append("inspect")
+    for tool in ("httpx", "katana", "ffuf"):
+        if getattr(args, tool, False):
+            steps.append(tool)
+    return tuple(steps)
+
+
+def _select_vuln_steps(args: argparse.Namespace) -> tuple[str, ...]:
+    steps: list[str] = []
+    if getattr(args, "A", False) or getattr(args, "vuln", False):
+        steps.append("cpe")
+    for tool in ("nuclei", "searchsploit", "nmap_vuln"):
+        if getattr(args, tool, False):
+            steps.append(tool)
+    return tuple(steps)
+
+
+def _default_web_endpoints_for_host(target: str) -> list[str]:
+    host = f"[{target}]" if ":" in target and not target.startswith("[") else target
+    return [f"http://{host}/", f"https://{host}/"]
+
+
+def _load_from_assessment(
+    database: Database, scan_id: str, *, saved: ScanResult | None = None
+) -> tuple[ScopeManager, str, list[str]]:
+    saved = saved if saved is not None else database.get_scan(scan_id)
+    raw_targets = [
+        item.strip()
+        for item in saved.targets
+        if isinstance(item, str) and item.strip()
+    ]
+    if not raw_targets:
+        raw_targets = [
+            host.address
+            for host in saved.hosts
+            if host.address and host.address != "unknown"
+        ]
+    if not raw_targets:
+        raise ScopeError(
+            f"Saved assessment {scan_id} contains no authorized in-scope targets"
+        )
+    scope = ScopeManager(raw_targets)
+
+    endpoints: list[str] = []
+
+    def add_if_in_scope(candidate: str) -> None:
+        if not candidate:
+            return
+        try:
+            validated = scope.validate_url(candidate)
+        except ScopeError:
+            return
+        if validated not in endpoints:
+            endpoints.append(validated)
+
+    for host in saved.hosts:
+        candidate_hosts = [
+            name
+            for name in (*host.hostnames, host.address)
+            if name and name != "unknown"
+        ]
+        for port in host.ports:
+            if (
+                port.state.lower() != "open"
+                or port.number is None
+                or port.protocol.lower() != "tcp"
+            ):
+                continue
+            service = port.service.lower().replace("_", "-")
+            if "https" in service or "ssl/http" in service:
+                scheme = "https"
+            elif "http" in service:
+                scheme = "http"
+            else:
+                continue
+            for host_label in candidate_hosts:
+                bracketed = (
+                    f"[{host_label}]"
+                    if ":" in host_label and not host_label.startswith("[")
+                    else host_label
+                )
+                add_if_in_scope(f"{scheme}://{bracketed}:{port.number}/")
+
+    http_items = saved.metadata.get("http_inspections") or []
+    if not http_items and isinstance(saved.metadata.get("http"), dict):
+        http_items = [saved.metadata["http"]]
+    for item in http_items:
+        if isinstance(item, dict):
+            add_if_in_scope(str(item.get("url") or ""))
+
+    web_tools = saved.metadata.get("web_tools")
+    if isinstance(web_tools, dict):
+        for item in web_tools.get("httpx") or ():
+            if isinstance(item, dict):
+                add_if_in_scope(str(item.get("url") or ""))
+
+    for asset in saved.assets:
+        if asset.asset_type == "web":
+            add_if_in_scope(str(asset.metadata.get("url") or ""))
+
+    if not endpoints:
+        candidate_targets = list(raw_targets)
+        for host in saved.hosts:
+            if host.address and host.address != "unknown":
+                candidate_targets.append(host.address)
+            candidate_targets.extend(host.hostnames)
+        for item in candidate_targets:
+            if "://" in item:
+                add_if_in_scope(item)
+            else:
+                try:
+                    canonical = scope.validate_target(item, resolve=False)
+                except ScopeError:
+                    continue
+                for candidate_url in _default_web_endpoints_for_host(canonical):
+                    add_if_in_scope(candidate_url)
+
+    if not endpoints:
+        raise ScopeError(
+            f"Saved assessment {scan_id} yielded no in-scope web targets"
+        )
+
+    primary_raw = raw_targets[0]
+    primary_identity = normalize_target(primary_raw)
+    if primary_identity.is_url:
+        primary_target = scope.validate_url(primary_identity.canonical)
+    else:
+        primary_target = scope.validate_target(
+            primary_identity.canonical, resolve=False
+        )
+    return scope, primary_target, endpoints
 
 
 def _safe_display_target(target: str) -> str:
